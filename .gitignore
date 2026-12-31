@@ -1,0 +1,15 @@
+# Blood toolchain local cache / store
+.blood/
+
+# Built binaries
+/blood-mutate
+/target/
+*.exe
+
+# Scratch / report outputs
+/dist/
+*.sarif
+*.mutation-report.json
+
+# OS / editor
+.DS_Store
