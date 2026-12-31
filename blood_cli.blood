@@ -1,0 +1,467 @@
+/// Direct-argv Blood toolchain invocation (`std.sys.Process`, zero shell wrappers)
+/// and strict Blood 0.0.28 `blood test --json` outcome classification.
+namespace blood_mutate
+
+/// Parsed summary of a single `blood test --json` execution.
+@derive(Eq, Show)
+pub struct BloodTestParsed {
+    pub ok: bool
+    pub exit_code: u64
+    pub requested_engine: str
+    pub listed: u64
+    pub picked: u64
+    pub executed: u64
+    pub passed: u64
+    pub failed: u64
+    pub skipped: u64
+    pub refused: u64
+    pub has_timeout_choice: bool
+    pub timeout_detail: str
+    pub has_vm_step_budget_gap: bool
+    pub has_other_vm_gap: bool
+    pub vm_gap_detail: str
+    pub has_failed_choice: bool
+    pub failed_test_name: str
+    pub failed_detail: str
+    pub has_compile_refusal: bool
+    pub compile_refusal_detail: str
+    pub has_no_matching_tests: bool
+    pub first_refusal_detail: str
+}
+
+/// Strict outcome produced by classifying one mutant execution.
+@derive(Eq, Show)
+pub enum ClassifiedOutcome {
+    Killed { failing_test: str, detail: str, reaching_tests: u64 }
+    Survived { reaching_tests: u64 }
+    Unviable { reason: str }
+    Timeout { reason: str }
+    NeedsNativeFallback { reason: str }
+    Untested
+    ToolFailure { reason: str }
+}
+
+/// Resolve the `blood` toolchain binary path without spawning any shell.
+pub fn resolve_blood_binary(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let trimmed = explicit.trim()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    if std.sys.Env.var("BLOOD_BIN") is .Some(env_bin) {
+        let eb = env_bin.trim()
+        if !eb.is_empty() {
+            return eb
+        }
+    }
+    if std.sys.which("blood", std.sys.WhichMode.BinaryOnly) is .Some(found) {
+        return found
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let local_bin = std.path.join(home, ".blood/bin/blood")
+        if (std.sys.Fs.exists(local_bin) ?? false) {
+            return local_bin
+        }
+    }
+    fail Fault.toolchain("could not find `blood` binary (pass --blood PATH or set BLOOD_BIN / PATH)")
+}
+
+/// Build an inherited environment list (`KEY=VALUE`) with worker-safe Blood overrides:
+/// `BLOOD_JOBS=1` (prevents N x M oversubscription), optional `BLOOD_NO_VERDICT_CACHE=1`,
+/// and optional `BLOOD_TEST_VM=1` (enables Blood's hybrid VM-for-pure + native-for-host lane).
+priv fn build_worker_env(nocache: bool, vm_lane: bool = false) -> Vec<str> needs { std.sys.Env } {
+    let entries = std.sys.Env.vars_bytes()
+    let out: Vec<str> = []
+    for entry in entries {
+        let k = entry.key.to_str() catch { std.Malformed { .. } => continue }
+        let v = entry.value.to_str() catch { std.Malformed { .. } => continue }
+        if k == "BLOOD_JOBS" || k == "BLOOD_NO_VERDICT_CACHE" || k == "BLOOD_DB" || k == "BLOOD_TEST_VM" {
+            continue
+        }
+        out.push("$k=$v")
+    }
+    out.push("BLOOD_JOBS=1")
+    if nocache {
+        out.push("BLOOD_NO_VERDICT_CACHE=1")
+    }
+    if vm_lane {
+        out.push("BLOOD_TEST_VM=1")
+    }
+    out
+}
+
+/// Build a direct-argv `std.sys.Command` for `blood --db <db_dir> <args...>`.
+pub fn build_blood_command(
+    blood_bin: str,
+    cwd: str,
+    db_dir: str,
+    extra_args: [str],
+    timeout_ms: u64,
+    move env_vars: Vec<str>,
+) -> std.sys.Command {
+    let cmd = std.sys.command(blood_bin)
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, db_dir)
+    for a in extra_args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = .Some(move env_vars)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    if timeout_ms > 0 {
+        std.sys.timeout(mut cmd, timeout_ms * 1_000_000)
+    }
+    cmd
+}
+
+/// Query `blood --version` cleanly via direct argv.
+pub fn query_blood_version(blood_bin: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(blood_bin)
+    std.sys.arg(mut cmd, "--version")
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return "unknown"
+    }
+    let line = out.stdout.trim()
+    if line.is_empty() { "unknown" } else { line }
+}
+
+/// Query `git -C <dir> diff --unified=0 --no-color <base> -- *.blood` via direct argv.
+pub fn query_git_diff_blood(target_dir: str, base_ref: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let git_bin = std.sys.which("git", std.sys.WhichMode.BinaryOnly) ?? "git"
+    let cmd = std.sys.command(git_bin)
+    std.sys.in_dir(mut cmd, target_dir)
+    std.sys.arg(mut cmd, "diff")
+    std.sys.arg(mut cmd, "--unified=0")
+    std.sys.arg(mut cmd, "--no-color")
+    if !base_ref.is_empty() {
+        std.sys.arg(mut cmd, base_ref)
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "*.blood")
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, 15_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fault.io("failed to execute `git diff` in '$target_dir'")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                let msg = out.stderr.trim()
+                fail Fault.invalid_input("git diff failed (exit $code): $msg")
+            }
+        }
+        _ => fail Fault.io("git diff terminated abnormally")
+    }
+    out.stdout
+}
+
+/// Return true if a diagnostic message indicates a compile/load/typecheck/ownership refusal.
+priv fn is_compile_diagnostic(msg: view str) -> bool {
+    msg.contains("[load]")
+        || msg.contains("[check]")
+        || msg.contains("[lower]")
+        || msg.contains("[emit]")
+        || msg.contains("[access]")
+        || msg.contains("rejected ")
+        || msg.contains("syntax_error")
+        || msg.contains("type_mismatch")
+        || msg.contains("unbound_name")
+        || msg.contains("unclosed_delimiter")
+        || msg.contains("duplicate_definition")
+        || msg.contains("incomplete reach:")
+}
+
+/// Return true if a refusal/detail string indicates a VM-only engine incompatibility
+/// (distinct from compile errors and `step_budget_exceeded` hangs).
+priv fn is_vm_incompat_diagnostic(msg: view str) -> bool {
+    msg.contains("the VM stopped without a verdict")
+        || msg.contains("cannot run on the requested engine")
+        || msg.contains("test_engine_unavailable")
+        || msg.contains("requires native")
+        || msg.contains("left as a gap")
+        || msg.contains("the VM cannot")
+        || msg.contains("unsupported in the VM")
+}
+
+/// Extract a trimmed diagnostic preview capped to keep reports readable.
+priv fn clip_detail(raw: view str, max_len: u64 = 240) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() <= max_len {
+        return trimmed
+    }
+    let cut = trimmed.floor_char_boundary(max_len)
+    let sub: view str = trimmed[0..cut]
+    "${sub}..."
+}
+
+/// Read an optional string field from a JSON object view without cloning the whole DOM.
+priv fn obj_str(v: view std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => match f.as_str_view() {
+            .Some(s) => s.to_owned()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+/// Read an optional u64 field from a JSON object view.
+priv fn obj_u64(v: view std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_u64() ?? 0
+        .None => 0
+    }
+}
+
+/// Read an optional bool field from a JSON object view.
+priv fn obj_bool(v: view std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? false
+        .None => false
+    }
+}
+
+/// Parse Blood 0.0.28 `blood test --json` stdout into [[BloodTestParsed]].
+pub fn parse_blood_test_json(raw_stdout: str) -> BloodTestParsed fails { Fault } {
+    let trimmed = raw_stdout.trim()
+    if trimmed.is_empty() {
+        fail Fault.toolchain("empty stdout from `blood test --json`")
+    }
+    let root = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => fail Fault.toolchain("invalid JSON from `blood test --json`: ${clip_detail(trimmed, 160)}")
+    }
+    if !root.is_object() {
+        fail Fault.toolchain("expected JSON object from `blood test --json`")
+    }
+
+    let ok = obj_bool(root, "ok")
+    let exit_code = obj_u64(root, "exit_code")
+    let requested_engine = obj_str(root, "requested_engine")
+    let listed = obj_u64(root, "listed")
+    let picked = obj_u64(root, "picked")
+    let executed = obj_u64(root, "executed")
+    let passed = obj_u64(root, "passed")
+    let failed = obj_u64(root, "failed")
+    let skipped = obj_u64(root, "skipped")
+    let refused = obj_u64(root, "refused")
+
+    let has_timeout_choice = false
+    let timeout_detail = ""
+    let has_vm_step_budget_gap = false
+    let has_other_vm_gap = false
+    let vm_gap_detail = ""
+    let has_failed_choice = false
+    let failed_test_name = ""
+    let failed_detail = ""
+    let has_compile_refusal = false
+    let compile_refusal_detail = ""
+    let has_no_matching_tests = false
+    let first_refusal_detail = ""
+
+    // Scan top-level refusals[]
+    if root.get_view("refusals") is .Some(refs) && refs.is_array() {
+        for i in 0..refs.len() {
+            if refs.at_view(i) is .Some(item) {
+                let why = obj_str(item, "why")
+                if !why.is_empty() && first_refusal_detail.is_empty() {
+                    first_refusal_detail = clip_detail(why)
+                }
+                if why.contains("step_budget_exceeded") {
+                    has_vm_step_budget_gap = true
+                    if timeout_detail.is_empty() {
+                        timeout_detail = clip_detail(why)
+                    }
+                } else if why.contains("no matching tests") {
+                    has_no_matching_tests = true
+                } else if is_compile_diagnostic(why) {
+                    has_compile_refusal = true
+                    if compile_refusal_detail.is_empty() {
+                        compile_refusal_detail = clip_detail(why)
+                    }
+                } else if is_vm_incompat_diagnostic(why) {
+                    has_other_vm_gap = true
+                    if vm_gap_detail.is_empty() {
+                        vm_gap_detail = clip_detail(why)
+                    }
+                }
+            }
+        }
+    }
+
+    // Scan choices[] for per-test stop reasons and per-choice refusals
+    if root.get_view("choices") is .Some(choices) && choices.is_array() {
+        for i in 0..choices.len() {
+            if choices.at_view(i) is .Some(ch) {
+                let cname = obj_str(ch, "name")
+                let cref = obj_str(ch, "refusal")
+                if !cref.is_empty() {
+                    if first_refusal_detail.is_empty() {
+                        first_refusal_detail = clip_detail(cref)
+                    }
+                    if cref.contains("step_budget_exceeded") {
+                        has_vm_step_budget_gap = true
+                        if timeout_detail.is_empty() {
+                            timeout_detail = clip_detail(cref)
+                        }
+                    } else if is_compile_diagnostic(cref) {
+                        has_compile_refusal = true
+                        if compile_refusal_detail.is_empty() {
+                            compile_refusal_detail = clip_detail(cref)
+                        }
+                    } else if is_vm_incompat_diagnostic(cref) {
+                        has_other_vm_gap = true
+                        if vm_gap_detail.is_empty() {
+                            vm_gap_detail = clip_detail(cref)
+                        }
+                    }
+                }
+
+                if ch.get_view("observation") is .Some(obs) && obs.is_object() {
+                    let stop = obj_str(obs, "stop")
+                    let detail = obj_str(obs, "detail")
+                    if stop == "Timeout" {
+                        has_timeout_choice = true
+                        if timeout_detail.is_empty() {
+                            timeout_detail = if detail.is_empty() { "test '$cname' timed out" } else { clip_detail(detail) }
+                        }
+                    } else if stop == "Gap" {
+                        if detail.contains("step_budget_exceeded") {
+                            has_vm_step_budget_gap = true
+                            if timeout_detail.is_empty() {
+                                timeout_detail = clip_detail(detail)
+                            }
+                        } else {
+                            has_other_vm_gap = true
+                            if vm_gap_detail.is_empty() {
+                                vm_gap_detail = if detail.is_empty() { "VM gap on '$cname'" } else { clip_detail(detail) }
+                            }
+                        }
+                    } else if stop == "Failed" {
+                        has_failed_choice = true
+                        if failed_test_name.is_empty() {
+                            failed_test_name = cname
+                            failed_detail = clip_detail(detail)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    BloodTestParsed {
+        ok
+        exit_code
+        requested_engine
+        listed
+        picked
+        executed
+        passed
+        failed
+        skipped
+        refused
+        has_timeout_choice
+        timeout_detail
+        has_vm_step_budget_gap
+        has_other_vm_gap
+        vm_gap_detail
+        has_failed_choice
+        failed_test_name
+        failed_detail
+        has_compile_refusal
+        compile_refusal_detail
+        has_no_matching_tests
+        first_refusal_detail
+    }
+}
+
+/// Apply the strict 8-step Blood 0.0.28 outcome precedence taxonomy:
+///   1. Process-level wall timeout -> Timeout
+///   2. Choice `observation.stop == "Timeout"` -> Timeout (checked BEFORE `failed > 0`!)
+///   3. Choice `observation.stop == "Gap"` with `step_budget_exceeded` -> Timeout
+///   4. Choice `observation.stop == "Failed"` -> Killed
+///   5. Non-budget VM `Gap` under `--engine auto` (when running VM) -> NeedsNativeFallback
+///   6. Compile/load/check/lower/emit refusal (`refused > 0`) -> Unviable (even if unaffected tests passed!)
+///   7. Zero matching tests (`no matching tests` or `picked == 0 && executed == 0`) -> Untested
+///   8. `ok && exit_code == 0 && executed > 0 && failed == 0 && refused == 0` -> Survived
+///   9. Everything else -> ToolFailure (never silently misclassified)
+pub fn classify_blood_test_output(
+    output: std.sys.Output,
+    engine_mode: EngineMode,
+    ran_engine: str,
+) -> ClassifiedOutcome {
+    // 1. Process-level timeout
+    if output.timed_out {
+        return .Timeout { reason: "process timed out after ${output.elapsed_ms} ms" }
+    }
+
+    let parsed = parse_blood_test_json(output.stdout) catch {
+        Fault { message, .. } => {
+            let err_snip = clip_detail(output.stderr, 180)
+            if !err_snip.is_empty() {
+                return .ToolFailure { reason: "$message (stderr: $err_snip)" }
+            }
+            return .ToolFailure { reason: message }
+        }
+    }
+
+    // 2. Native per-test Timeout (exits 1 with failed == 1; must precede Killed)
+    if parsed.has_timeout_choice {
+        return .Timeout { reason: parsed.timeout_detail }
+    }
+
+    // 3. VM infinite loop hitting step_budget_exceeded (exits 2 with refused == 1; must precede Unviable)
+    if parsed.has_vm_step_budget_gap {
+        return .Timeout { reason: parsed.timeout_detail }
+    }
+
+    // 4. Genuine runtime/assertion/trap failure -> Killed
+    if parsed.has_failed_choice {
+        let reaching = if parsed.picked > 0 { parsed.picked } else { parsed.executed }
+        return .Killed {
+            failing_test: parsed.failed_test_name
+            detail: parsed.failed_detail
+            reaching_tests: reaching
+        }
+    }
+
+    // 5. Non-budget VM gap under `--engine auto`: promote single mutant to native fallback
+    if parsed.has_other_vm_gap && engine_mode == .Auto && (ran_engine == "vm" || ran_engine == "auto") {
+        return .NeedsNativeFallback { reason: parsed.vm_gap_detail }
+    }
+
+    // 6. Compile/load/check/lower/emit refusal -> Unviable (NEVER a kill!)
+    if parsed.refused > 0 && parsed.has_compile_refusal {
+        return .Unviable { reason: parsed.compile_refusal_detail }
+    }
+
+    // 7. No reaching tests cover this file -> Untested
+    if parsed.has_no_matching_tests || (parsed.picked == 0 && parsed.executed == 0 && parsed.refused <= 1) {
+        return .Untested
+    }
+
+    // Non-budget VM gap under explicit `--engine vm`
+    if parsed.has_other_vm_gap {
+        return .Unviable { reason: parsed.vm_gap_detail }
+    }
+
+    // 8. Clean pass with executed tests -> Survived
+    if parsed.ok && parsed.exit_code == 0 && parsed.executed > 0 && parsed.failed == 0 && parsed.refused == 0 {
+        let reaching = if parsed.picked > 0 { parsed.picked } else { parsed.executed }
+        return .Survived { reaching_tests: reaching }
+    }
+
+    // 9. Fallback: unexpected refusal/error
+    if parsed.refused > 0 {
+        let why = if parsed.first_refusal_detail.is_empty() {
+            "blood test refused ${parsed.refused} item(s) without verdict"
+        } else {
+            parsed.first_refusal_detail
+        }
+        return .Unviable { reason: why }
+    }
+    .ToolFailure { reason: "unexpected blood test result (ok=${parsed.ok}, exit=${parsed.exit_code}, failed=${parsed.failed}, refused=${parsed.refused})" }
+}

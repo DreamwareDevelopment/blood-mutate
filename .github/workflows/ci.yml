@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Check, Lexicon Lint, Dead-Code, Guard, ASan & Release Build (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_LINUX_X86_64_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+      BLOOD_TOOLCHAIN_AUTO: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install verified Blood v${{ env.BLOOD_VERSION }} archive
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "$tmp/$archive"
+          echo "${BLOOD_LINUX_X86_64_SHA256}  ${tmp}/${archive}" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          test -x "$HOME/.local/blood/blood"
+          test -s "$HOME/.local/blood/std-store/sysroot.k2"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: blood --version
+
+      - name: Type-check, Lexicon Lint & Dead-Code Audit
+        run: |
+          blood check
+          blood lint
+          blood lint --dead --entry blood_mutate.main
+
+      - name: Run test suite (native + --guard + --release --asan)
+        run: |
+          blood test --show-output
+          blood test --guard
+          blood test --release --asan
+
+      - name: Build release binary & CLI smoke test
+        run: |
+          blood build --release blood_mutate.main -o blood-mutate
+          ls -lh blood-mutate
+          ./blood-mutate version
+          ./blood-mutate help > /dev/null
+          ./blood-mutate plan . --sample 5 --json > /dev/null
+          sh -n install.sh

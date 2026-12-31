@@ -1,0 +1,122 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.2.0.schema.json",
+  "specVersion": "1.2.0",
+  "name": "blood-mutate",
+  "version": "0.1.0",
+  "kind": "cli-tool",
+  "summary": "Pure-Blood mutation testing CLI and confined stdio MCP server for Blood 0.0.28 projects and AI coding agents.",
+  "url": "https://github.com/DreamwareDevelopment/blood-mutate",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DreamwareDevelopment/blood-mutate"
+  },
+  "documentation": "https://github.com/DreamwareDevelopment/blood-mutate/blob/main/SKILL.md",
+  "license": "MIT",
+  "blood": {
+    "minVersion": "0.0.28",
+    "testedVersions": [
+      "0.0.28"
+    ],
+    "notes": "Built and verified against pinned Blood 0.0.28 with zero unsafe blocks, zero C FFI, and zero network access."
+  },
+  "platforms": [
+    "macos",
+    "linux"
+  ],
+  "maturity": "alpha",
+  "topics": [
+    "mutation-testing",
+    "testing",
+    "verification",
+    "mcp",
+    "sarif",
+    "cli",
+    "ai-agents",
+    "devtools"
+  ],
+  "maintainers": [
+    {
+      "github": "DreamwareDevelopment",
+      "name": "Zander Pyle"
+    }
+  ],
+  "usage": {
+    "summary": "Plan and execute isolated scratch-copy mutation tests against Blood packages with VM-first execution, strict outcome taxonomy, SARIF 2.1.0 output, and a confined 4-tool stdio MCP server.",
+    "commands": [
+      {
+        "label": "Install via Homebrew",
+        "command": "brew install DreamwareDevelopment/tap/blood-mutate"
+      },
+      {
+        "label": "List mutation sites in a Blood package",
+        "command": "blood-mutate plan ."
+      },
+      {
+        "label": "Run isolated mutation testing on git-changed lines",
+        "command": "blood-mutate run . --diff origin/main --min-kill-rate 80"
+      },
+      {
+        "label": "Start confined stdio MCP server",
+        "command": "blood-mutate mcp --mcp-root ./workspace"
+      }
+    ]
+  },
+  "safety": {
+    "notes": [
+      "Never mutates files inside the target repository or its default Blood store; all edits happen exclusively in disposable scratch copies outside the target tree.",
+      "Executes the Blood compiler and git via direct argv arrays (`std.sys.Process`) with zero shell wrappers (`sh -c`).",
+      "Confines all MCP filesystem inputs and outputs strictly inside `--mcp-root` with canonical symlink verification.",
+      "100% offline: requires zero network capabilities."
+    ]
+  },
+  "links": [
+    {
+      "label": "GitHub Releases",
+      "url": "https://github.com/DreamwareDevelopment/blood-mutate/releases",
+      "kind": "release"
+    },
+    {
+      "label": "Agent Skill (SKILL.md)",
+      "url": "https://github.com/DreamwareDevelopment/blood-mutate/blob/main/SKILL.md",
+      "kind": "documentation"
+    },
+    {
+      "label": "Security Policy",
+      "url": "https://github.com/DreamwareDevelopment/blood-mutate/blob/main/SECURITY.md",
+      "kind": "documentation"
+    },
+    {
+      "label": "Changelog",
+      "url": "https://github.com/DreamwareDevelopment/blood-mutate/blob/main/CHANGELOG.md",
+      "kind": "documentation"
+    }
+  ],
+  "packages": [
+    {
+      "path": ".",
+      "releaseTag": "v{version}",
+      "access": [
+        {
+          "kind": "Process",
+          "reason": "Invokes `blood` (check/test) and optional `git diff` via direct argv arrays with zero shell wrappers to verify green controls and execute mutants inside isolated scratch directories."
+        },
+        {
+          "kind": "Fs",
+          "reason": "Reads target Blood packages, creates and removes disposable scratch copies outside the target repo, and writes optional JSON, SARIF, and Markdown reports."
+        },
+        {
+          "kind": "Env",
+          "reason": "Reads CLI arguments, PATH/BLOOD_BIN for locating the Blood compiler, and builds child worker environments (`BLOOD_JOBS=1`, `BLOOD_NO_VERDICT_CACHE=1`)."
+        },
+        {
+          "kind": "Stdio",
+          "reason": "Prints terminal summaries, JSON/SARIF/Markdown reports, and serves newline-delimited JSON-RPC messages for the stdio MCP server."
+        },
+        {
+          "kind": "Clock",
+          "reason": "Measures control baseline wall time to scale per-mutant timeouts and reports execution durations."
+        }
+      ]
+    }
+  ]
+}

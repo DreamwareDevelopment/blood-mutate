@@ -1,0 +1,268 @@
+/// Output formatters for blood-mutate:
+///   - Human terminal summary + unified diffs per surviving mutant
+///   - Pretty JSON report (`schema_version: 1`)
+///   - SARIF 2.1.0 (for GitHub Code Scanning)
+///   - Markdown PR comment summary
+namespace blood_mutate
+
+/// Format an optional kill-rate percentage to 1 decimal place (e.g., "87.5%" or "N/A").
+pub fn format_pct(pct: Option<f64>) -> str {
+    match pct {
+        .Some(v) => {
+            let tenths = (v * 10.0 + 0.5).to_u64()
+            let whole = tenths / 10
+            let frac = tenths % 10
+            "$whole.$frac%"
+        }
+        .None => "N/A"
+    }
+}
+
+/// Format a [[PlanReport]] as concise terminal text.
+pub fn format_plan_text(report: PlanReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("blood-mutate plan: ")
+    b.push_u64(report.total_selected)
+    b.push_str(" selected / ")
+    b.push_u64(report.total_discovered)
+    b.push_str(" discovered across ")
+    b.push_u64(report.files_scanned)
+    b.push_str(" file(s) (skipped ")
+    b.push_u64(report.skipped_count)
+    b.push_str(")\n")
+    for m in report.mutants {
+        b.push_str("  [")
+        b.push_str(m.op)
+        b.push_str("] ")
+        b.push_str(m.id)
+        b.push_str("  (")
+        b.push_str(m.fn_name)
+        b.push_str(") ")
+        b.push_str(m.description)
+        b.push_byte('\n')
+    }
+    b.to_str() ?? ""
+}
+
+/// Format a [[MutationReport]] as a human-readable terminal summary with unified diffs.
+pub fn format_report_text(report: MutationReport, show_timeouts: bool) -> str {
+    let s = report.summary
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("blood-mutate ")
+    b.push_str(report.tool_version)
+    b.push_str(" (")
+    b.push_str(report.toolchain)
+    b.push_str(")\n")
+    b.push_str("Target: ")
+    b.push_str(report.target_root)
+    b.push_str("\nControl: ")
+    b.push_u64(report.control.passed_tests)
+    b.push_str(" test(s) passed in ")
+    b.push_u64(report.control.elapsed_ms)
+    b.push_str(" ms (engine=")
+    b.push_str(report.control.engine)
+    b.push_str(")\n")
+    b.push_str("Summary: kill_rate=")
+    b.push_str(format_pct(s.kill_rate_pct))
+    b.push_str(" | killed=")
+    b.push_u64(s.killed)
+    b.push_str(" | survived=")
+    b.push_u64(s.survived)
+    b.push_str(" | unviable=")
+    b.push_u64(s.unviable)
+    b.push_str(" | timeout=")
+    b.push_u64(s.timeout)
+    b.push_str(" | untested=")
+    b.push_u64(s.untested)
+    b.push_str(" | skipped=")
+    b.push_u64(s.skipped)
+    b.push_str(" | elapsed=")
+    b.push_u64(s.elapsed_ms)
+    b.push_str(" ms\n")
+
+    if s.survived > 0 {
+        b.push_str("\nSurviving mutants:\n")
+        for m in report.mutants {
+            if m.status == "survived" {
+                b.push_str("\n[SURVIVED")
+                if m.untested {
+                    b.push_str("/UNTESTED")
+                }
+                b.push_str("] ")
+                b.push_str(m.id)
+                b.push_str(" (")
+                b.push_str(m.fn_name)
+                b.push_str(") - ")
+                b.push_str(m.description)
+                b.push_str(" [")
+                b.push_u64(m.elapsed_ms)
+                b.push_str(" ms, engine=")
+                b.push_str(m.engine_used)
+                b.push_str("]\n")
+                if !m.diff.is_empty() {
+                    b.push_str(m.diff)
+                }
+            }
+        }
+    }
+
+    if show_timeouts && s.timeout > 0 {
+        b.push_str("\nTimed-out mutants:\n")
+        for m in report.mutants {
+            if m.status == "timeout" {
+                b.push_str("\n[TIMEOUT] ")
+                b.push_str(m.id)
+                b.push_str(" (")
+                b.push_str(m.fn_name)
+                b.push_str(") - ")
+                b.push_str(m.reason)
+                b.push_byte('\n')
+                if !m.diff.is_empty() {
+                    b.push_str(m.diff)
+                }
+            }
+        }
+    }
+
+    b.to_str() ?? ""
+}
+
+/// Format a [[MutationReport]] as a compact Markdown PR summary.
+pub fn format_report_markdown(report: MutationReport) -> str {
+    let s = report.summary
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("## blood-mutate Summary\n\n")
+    b.push_str("| Metric | Value |\n")
+    b.push_str("|---|---:|\n")
+    b.push_str("| Kill rate | **")
+    b.push_str(format_pct(s.kill_rate_pct))
+    b.push_str("** |\n")
+    b.push_str("| Killed | ")
+    b.push_u64(s.killed)
+    b.push_str(" |\n")
+    b.push_str("| Survived | ")
+    b.push_u64(s.survived)
+    b.push_str(" |\n")
+    b.push_str("| Unviable (compile error) | ")
+    b.push_u64(s.unviable)
+    b.push_str(" |\n")
+    b.push_str("| Timeout | ")
+    b.push_u64(s.timeout)
+    b.push_str(" |\n")
+    b.push_str("| Untested files | ")
+    b.push_u64(s.untested)
+    b.push_str(" |\n")
+    b.push_str("| Skipped | ")
+    b.push_u64(s.skipped)
+    b.push_str(" |\n")
+    b.push_str("| Elapsed | ")
+    b.push_u64(s.elapsed_ms)
+    b.push_str(" ms |\n")
+
+    if s.survived > 0 {
+        b.push_str("\n### Surviving Mutants\n\n")
+        for m in report.mutants {
+            if m.status == "survived" {
+                b.push_str("<details>\n<summary><code>")
+                b.push_str(m.file)
+                b.push_byte(':')
+                b.push_u64(m.line)
+                b.push_byte(':')
+                b.push_u64(m.col)
+                b.push_str("</code> (<code>")
+                b.push_str(m.op)
+                b.push_str("</code> in <code>")
+                b.push_str(m.fn_name)
+                b.push_str("</code>): ")
+                b.push_str(m.description)
+                if m.untested {
+                    b.push_str(" [untested]")
+                }
+                b.push_str("</summary>\n\n```diff\n")
+                b.push_str(m.diff)
+                b.push_str("```\n\n</details>\n\n")
+            }
+        }
+    } else {
+        b.push_str("\nAll viable tested mutants were killed.\n")
+    }
+
+    b.to_str() ?? ""
+}
+
+/// Push a JSON-encoded rule entry for SARIF 2.1.0.
+priv fn push_sarif_rule(mut b: std.bytes.Bytes, id: str, desc: str, first: bool) {
+    if !first {
+        b.push_byte(',')
+    }
+    b.push_str(r#"{"id":"#)
+    b.push_str(std.json.encode(id))
+    b.push_str(r#","shortDescription":{"text":"#)
+    b.push_str(std.json.encode(desc))
+    b.push_str("}}")
+}
+
+/// Format a [[MutationReport]] as SARIF 2.1.0 JSON for GitHub Code Scanning.
+pub fn format_report_sarif(report: MutationReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048)
+    b.push_str(r#"{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{"tool":{"driver":{"name":"#)
+    b.push_str(std.json.encode(TOOL_NAME))
+    b.push_str(r#","version":"#)
+    b.push_str(std.json.encode(TOOL_VERSION))
+    b.push_str(r#","informationUri":"https://github.com/DreamwareDevelopment/blood-mutate","rules":["#)
+    push_sarif_rule(mut b, "blood-mutate/survived/rel", "Surviving relational boundary mutant", true)
+    push_sarif_rule(mut b, "blood-mutate/survived/bool", "Surviving boolean logic mutant", false)
+    push_sarif_rule(mut b, "blood-mutate/survived/neg", "Surviving unary negation mutant", false)
+    push_sarif_rule(mut b, "blood-mutate/survived/arith", "Surviving arithmetic operator mutant", false)
+    push_sarif_rule(mut b, "blood-mutate/survived/lit", "Surviving boundary literal mutant", false)
+    push_sarif_rule(mut b, "blood-mutate/survived/ret", "Surviving return-value mutant", false)
+    push_sarif_rule(mut b, "blood-mutate/timeout", "Mutant timed out during test execution", false)
+    b.push_str(r#"]}},"results":["#)
+
+    let first = true
+    for m in report.mutants {
+        if m.status == "survived" || m.status == "timeout" {
+            if !first {
+                b.push_byte(',')
+            }
+            first = false
+            let rule_id = if m.status == "survived" { "blood-mutate/survived/${m.op}" } else { "blood-mutate/timeout" }
+            let level = if m.status == "survived" { "warning" } else { "note" }
+            let msg = if m.status == "survived" {
+                let tag = if m.untested { " (no reaching tests)" } else { "" }
+                "Surviving mutant `${m.id}` in `${m.fn_name}`: ${m.description}${tag}\n${m.diff}"
+            } else {
+                "Timed-out mutant `${m.id}` in `${m.fn_name}`: ${m.description} (${m.reason})"
+            }
+            b.push_str(r#"{"ruleId":"#)
+            b.push_str(std.json.encode(rule_id))
+            b.push_str(r#","level":"#)
+            b.push_str(std.json.encode(level))
+            b.push_str(r#","message":{"text":"#)
+            b.push_str(std.json.encode(msg))
+            b.push_str(r#"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"#)
+            b.push_str(std.json.encode(m.file))
+            b.push_str(r#"},"region":{"startLine":"#)
+            b.push_u64(m.line)
+            b.push_str(r#","startColumn":"#)
+            b.push_u64(m.col)
+            b.push_str("}}}]}")
+        }
+    }
+
+    b.push_str("]}]}")
+    let raw = b.to_str() ?? "{}"
+    std.json.format_pretty(raw) ?? raw
+}
+
+/// Format a [[MutationReport]] as pretty-printed JSON.
+pub fn format_report_json(report: MutationReport) -> str {
+    let raw = std.json.encode(report)
+    std.json.format_pretty(raw) ?? raw
+}
+
+/// Format a [[PlanReport]] as pretty-printed JSON.
+pub fn format_plan_json(report: PlanReport) -> str {
+    let raw = std.json.encode(report)
+    std.json.format_pretty(raw) ?? raw
+}

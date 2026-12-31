@@ -1,0 +1,10 @@
+/// Binary entrypoint for blood-mutate (`blood_mutate.main`).
+namespace blood_mutate
+
+/// Wire host capabilities and return the POSIX exit status byte.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        dispatch_cli(args.view_of())?.code()
+    }
+}

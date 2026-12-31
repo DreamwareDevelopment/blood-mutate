@@ -1,0 +1,15 @@
+/// blood-mutate: pure-Blood (0.0.28) mutation testing CLI and confined stdio MCP server.
+/// Zero unsafe blocks, zero C FFI, zero network access.
+Package {
+    name: "blood_mutate"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    entry: "blood_mutate.main"
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
