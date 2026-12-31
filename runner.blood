@@ -1,0 +1,704 @@
+/// Isolated scratch-copy mutation runner, green control gate, worker pool,
+/// and deterministic plan/run orchestration.
+///
+/// Safety invariant: target repository files and default Blood stores are NEVER modified.
+namespace blood_mutate
+
+/// Decide if a directory entry should be skipped during recursive source walk or scratch copy.
+priv fn is_skipped_dir_name(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "target" || name == "dist" || name == "node_modules"
+}
+
+/// Decide if a repo-relative `.blood` path is a manifest, test, or benchmark file (never mutated).
+pub fn is_excluded_source_path(rel_path: str, excludes: [str]) -> bool {
+    if !rel_path.ends_with(".blood") {
+        return true
+    }
+    if rel_path == "package.blood" || rel_path == "workspace.blood"
+        || rel_path.ends_with("/package.blood") || rel_path.ends_with("/workspace.blood")
+    {
+        return true
+    }
+    if rel_path.ends_with("_tests.blood")
+        || rel_path.ends_with("_spec.blood")
+        || rel_path.ends_with("_bench.blood")
+        || rel_path == "tests.blood"
+        || rel_path.ends_with("/tests.blood")
+        || rel_path.starts_with("tests/")
+        || rel_path.contains("/tests/")
+        || rel_path.starts_with("benches/")
+        || rel_path.contains("/benches/")
+    {
+        return true
+    }
+    for ex in excludes {
+        let pat = ex.trim()
+        if !pat.is_empty() && (rel_path == pat || rel_path.starts_with(pat) || rel_path.contains(pat)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Recursively collect sorted repo-relative mutable `.blood` file paths under `root_dir`.
+pub fn collect_mutable_files(
+    root_dir: str,
+    files_filter: [str],
+    excludes: [str],
+) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let out: Vec<str> = []
+    let stack: Vec<str> = [""]
+
+    while (try stack.pop()).ok() is .Some(rel_dir) {
+        let entries = if rel_dir.is_empty() {
+            std.sys.Fs.list(root_dir) catch {
+                std.sys.IoError { .. } => fail Fault.io("failed to list directory '$root_dir'")
+            }
+        } else {
+            let abs_dir = std.path.join(root_dir, rel_dir)
+            std.sys.Fs.list(abs_dir) catch {
+                std.sys.IoError { .. } => fail Fault.io("failed to list directory '$abs_dir'")
+            }
+        }
+        for entry in entries {
+            if entry.kind == .Symlink {
+                continue
+            }
+            if entry.kind == .Dir {
+                if !is_skipped_dir_name(entry.name) {
+                    let next_rel = if rel_dir.is_empty() { entry.name.clone() } else { "$rel_dir/${entry.name}" }
+                    stack.push(next_rel)
+                }
+            } else if entry.kind == .File {
+                let rel_path = if rel_dir.is_empty() { entry.name.clone() } else { "$rel_dir/${entry.name}" }
+                if is_excluded_source_path(rel_path, excludes) {
+                    continue
+                }
+                if files_filter.len > 0 {
+                    let matched = for f in files_filter {
+                        let norm = std.path.normalize(f)
+                        if rel_path == norm || rel_path.ends_with("/$norm") {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !matched {
+                        continue
+                    }
+                }
+                out.push(rel_path)
+            }
+        }
+    }
+
+    out.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    out
+}
+
+/// Copy one directory's immediate entries and push subdirectories onto `stack`.
+priv fn copy_dir_entries(
+    abs_src: str,
+    abs_dst: str,
+    rel_dir: str,
+    skip_repo_junk: bool,
+    mut stack: Vec<str>,
+) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.make_dir_all(abs_dst) catch {
+        std.sys.IoError { .. } => fail Fault.io("failed to create directory '$abs_dst'")
+    }
+    let entries = std.sys.Fs.list(abs_src) catch {
+        std.sys.IoError { .. } => fail Fault.io("failed to list directory '$abs_src'")
+    }
+    for entry in entries {
+        if entry.kind == .Symlink {
+            continue
+        }
+        if entry.kind == .Dir {
+            if skip_repo_junk && is_skipped_dir_name(entry.name) {
+                continue
+            }
+            let next_rel = if rel_dir.is_empty() { entry.name.clone() } else { "$rel_dir/${entry.name}" }
+            stack.push(next_rel)
+        } else if entry.kind == .File {
+            let sfile = std.path.join(abs_src, entry.name)
+            let dfile = std.path.join(abs_dst, entry.name)
+            let _ = std.sys.Fs.copy_file_with(sfile, dfile, std.sys.CopyOptions {}) catch {
+                std.sys.IoError { .. } => fail Fault.io("failed to copy '$sfile' to '$dfile'")
+            }
+        }
+    }
+}
+
+/// Recursively copy a directory tree (skipping `.git`, `.blood`, `target`, `dist`, `node_modules`).
+priv fn copy_tree_clean(src_root: str, dst_root: str, skip_repo_junk: bool) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.make_dir_all(dst_root) catch {
+        std.sys.IoError { .. } => fail Fault.io("failed to create directory '$dst_root'")
+    }
+    let stack: Vec<str> = [""]
+    while (try stack.pop()).ok() is .Some(rel_dir) {
+        if rel_dir.is_empty() {
+            copy_dir_entries(src_root, dst_root, rel_dir, skip_repo_junk, mut stack)?
+        } else {
+            let abs_src = std.path.join(src_root, rel_dir)
+            let abs_dst = std.path.join(dst_root, rel_dir)
+            copy_dir_entries(abs_src, abs_dst, rel_dir, skip_repo_junk, mut stack)?
+        }
+    }
+}
+
+/// Validate that `target_dir` exists and contains `package.blood`, returning its canonical path.
+pub fn validate_target_package(target_dir: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let resolved = std.sys.Fs.resolve(target_dir) catch {
+        std.sys.IoError { .. } => fail Fault.invalid_input("target directory '$target_dir' does not exist")
+    }
+    let manifest = std.path.join(resolved, "package.blood")
+    if !(std.sys.Fs.exists(manifest) ?? false) {
+        fail Fault.invalid_input("no package.blood found in '$resolved'")
+    }
+    resolved
+}
+
+/// Discover and select mutation sites without running tests (`blood-mutate plan`).
+pub fn execute_plan(config: PlanConfig) -> PlanReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let root = validate_target_package(config.target_dir)?
+    let diff_set: Option<DiffLineSet> = match config.diff_base {
+        .Some(base_ref) => {
+            let diff_txt = query_git_diff_blood(root, base_ref)?
+            .Some(parse_git_diff(diff_txt))
+        }
+        .None => .None
+    }
+
+    let files = collect_mutable_files(root, config.files.view_of(), config.excludes.view_of())?
+    let all_sites: Vec<MutantSite> = []
+    let files_scanned: u64 = 0
+
+    for rel_path in files {
+        let abs_path = std.path.join(root, rel_path)
+        let source = std.sys.Fs.read_text(abs_path) catch {
+            _ => fail Fault.io("failed to read '$abs_path'")
+        }
+        files_scanned += 1
+        let file_sites = discover_file_mutants(rel_path, source, config.operators)
+        for site in move file_sites {
+            match diff_set {
+                .Some(ds) => {
+                    if ds.contains_line(site.file, site.line) {
+                        all_sites.push(move site)
+                    }
+                }
+                .None => all_sites.push(move site)
+            }
+        }
+    }
+
+    let total_discovered = all_sites.len()
+    let (selected, skipped_count) = select_mutants(
+        move all_sites,
+        config.sample,
+        config.seed,
+        config.shard_index,
+        config.shard_total,
+    )?
+
+    PlanReport {
+        target_root: root
+        files_scanned
+        total_discovered
+        total_selected: selected.len()
+        skipped_count
+        mutants: selected
+    }
+}
+
+/// Compute aggregate [[ReportSummary]] counts and kill rate from executed records.
+pub fn summarize_records(
+    records: [MutantRecord],
+    skipped_count: u64,
+    elapsed_ms: u64,
+    timeout_as_killed: bool,
+) -> ReportSummary {
+    let killed: u64 = 0
+    let survived: u64 = 0
+    let unviable: u64 = 0
+    let timeout: u64 = 0
+    let untested: u64 = 0
+
+    for rec in records {
+        if rec.untested {
+            untested += 1
+        }
+        if rec.status == "killed" {
+            killed += 1
+        } else if rec.status == "survived" {
+            survived += 1
+        } else if rec.status == "unviable" {
+            unviable += 1
+        } else if rec.status == "timeout" {
+            timeout += 1
+        }
+    }
+
+    let effective_killed = if timeout_as_killed { killed + timeout } else { killed }
+    let denom = effective_killed + survived
+    let kill_rate_pct: Option<f64> = if denom > 0 {
+        let pct = (effective_killed.to_f64() * 100.0) / denom.to_f64()
+        .Some(pct)
+    } else {
+        .None
+    }
+
+    ReportSummary {
+        total: records.len + skipped_count
+        killed
+        survived
+        unviable
+        timeout
+        skipped: skipped_count
+        untested
+        kill_rate_pct
+        elapsed_ms
+    }
+}
+
+/// Run baseline green control inside `<scratch>/control` with `<scratch>/db_control`.
+/// Under `--engine auto`, runs Blood's hybrid lane (`BLOOD_TEST_VM=1` without `--engine`),
+/// executing `Pure` tests on the fast VM lane and `HostEffectful` tests natively in one pass.
+/// Returns `(ControlSummary, lane_label)`.
+priv fn run_control_baseline(
+    blood_bin: str,
+    ctrl_dir: str,
+    ctrl_db: str,
+    engine_mode: EngineMode,
+    base_timeout_ms: u64,
+) -> (ControlSummary, str) needs { std.sys.Env, std.sys.Process } fails { Fault } {
+    let timeout_sec = if base_timeout_ms / 1000 < 30 { 30 } else { base_timeout_ms / 1000 }
+    let (args, vm_lane, label): (Vec<str>, bool, str) = match engine_mode {
+        .Auto => (["test", "--timeout", "$timeout_sec", "--json"], true, "auto")
+        .Vm => (["test", "--engine", "vm", "--timeout", "$timeout_sec", "--json"], false, "vm")
+        .Native => (["test", "--engine", "native", "--timeout", "$timeout_sec", "--json"], false, "native")
+    }
+    let env_vars = build_worker_env(true, vm_lane)
+    let cmd = build_blood_command(blood_bin, ctrl_dir, ctrl_db, args.view_of(), base_timeout_ms + 60_000, move env_vars)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fault.toolchain("failed to spawn `$blood_bin test` for control baseline")
+    }
+    let parsed = parse_blood_test_json(out.stdout) catch {
+        Fault { message, .. } => fail Fault.baseline_failed("control baseline failed to parse JSON: $message")
+    }
+
+    // Under `--engine auto`, if hybrid VM lane hits a VM gap, fall back cleanly to pure native.
+    if engine_mode == .Auto && !parsed.ok && parsed.has_other_vm_gap && !parsed.has_compile_refusal {
+        let nargs: Vec<str> = ["test", "--engine", "native", "--timeout", "$timeout_sec", "--json"]
+        let nenv = build_worker_env(true, false)
+        let ncmd = build_blood_command(blood_bin, ctrl_dir, ctrl_db, nargs.view_of(), base_timeout_ms + 60_000, move nenv)
+        let nout = std.sys.Process.run_status(ncmd) catch {
+            std.sys.IoError { .. } => fail Fault.toolchain("failed to spawn `$blood_bin test --engine native` for control baseline")
+        }
+        let nparsed = parse_blood_test_json(nout.stdout) catch {
+            Fault { message, .. } => fail Fault.baseline_failed("native control baseline failed to parse JSON: $message")
+        }
+        if !nparsed.ok || nparsed.passed == 0 {
+            fail Fault.baseline_failed("control baseline did not pass cleanly on native (ok=${nparsed.ok}, passed=${nparsed.passed}, failed=${nparsed.failed}, refused=${nparsed.refused})")
+        }
+        let summary = ControlSummary {
+            ok: true
+            engine: "native"
+            elapsed_ms: nout.elapsed_ms
+            listed_tests: nparsed.picked
+            passed_tests: nparsed.passed
+        }
+        return (summary, "native")
+    }
+
+    if !parsed.ok || parsed.passed == 0 {
+        fail Fault.baseline_failed("control baseline did not pass cleanly (engine=$label, ok=${parsed.ok}, passed=${parsed.passed}, failed=${parsed.failed}, refused=${parsed.refused})")
+    }
+
+    let summary = ControlSummary {
+        ok: true
+        engine: label.clone()
+        elapsed_ms: out.elapsed_ms
+        listed_tests: parsed.picked
+        passed_tests: parsed.passed
+    }
+    (summary, label)
+}
+
+/// Convert a [[ClassifiedOutcome]] + site metadata into a [[MutantRecord]].
+priv fn make_record(
+    site: MutantSite,
+    outcome: ClassifiedOutcome,
+    engine_used: str,
+    elapsed_ms: u64,
+) -> MutantRecord fails { Fault } {
+    let eng = engine_used.clone()
+    match outcome {
+        .Killed { failing_test, detail, reaching_tests } => MutantRecord {
+            id: site.id.clone()
+            file: site.file.clone()
+            line: site.line
+            col: site.col
+            op: site.op.clone()
+            fn_name: site.fn_name.clone()
+            original: site.original.clone()
+            replacement: site.replacement.clone()
+            description: site.description.clone()
+            status: MutantStatus.Killed.as_str()
+            untested: false
+            engine_used: eng
+            elapsed_ms
+            failing_test: failing_test.clone()
+            reason: detail.clone()
+            diff: site.diff.clone()
+            reaching_tests
+        }
+        .Survived { reaching_tests } => MutantRecord {
+            id: site.id.clone()
+            file: site.file.clone()
+            line: site.line
+            col: site.col
+            op: site.op.clone()
+            fn_name: site.fn_name.clone()
+            original: site.original.clone()
+            replacement: site.replacement.clone()
+            description: site.description.clone()
+            status: MutantStatus.Survived.as_str()
+            untested: false
+            engine_used: eng
+            elapsed_ms
+            failing_test: ""
+            reason: "all reaching tests passed"
+            diff: site.diff.clone()
+            reaching_tests
+        }
+        .Untested => MutantRecord {
+            id: site.id.clone()
+            file: site.file.clone()
+            line: site.line
+            col: site.col
+            op: site.op.clone()
+            fn_name: site.fn_name.clone()
+            original: site.original.clone()
+            replacement: site.replacement.clone()
+            description: site.description.clone()
+            status: MutantStatus.Survived.as_str()
+            untested: true
+            engine_used: eng
+            elapsed_ms
+            failing_test: ""
+            reason: "no reaching tests cover this file"
+            diff: site.diff.clone()
+            reaching_tests: 0
+        }
+        .Unviable { reason } => MutantRecord {
+            id: site.id.clone()
+            file: site.file.clone()
+            line: site.line
+            col: site.col
+            op: site.op.clone()
+            fn_name: site.fn_name.clone()
+            original: site.original.clone()
+            replacement: site.replacement.clone()
+            description: site.description.clone()
+            status: MutantStatus.Unviable.as_str()
+            untested: false
+            engine_used: eng
+            elapsed_ms
+            failing_test: ""
+            reason: reason.clone()
+            diff: site.diff.clone()
+            reaching_tests: 0
+        }
+        .Timeout { reason } => MutantRecord {
+            id: site.id.clone()
+            file: site.file.clone()
+            line: site.line
+            col: site.col
+            op: site.op.clone()
+            fn_name: site.fn_name.clone()
+            original: site.original.clone()
+            replacement: site.replacement.clone()
+            description: site.description.clone()
+            status: MutantStatus.Timeout.as_str()
+            untested: false
+            engine_used: eng
+            elapsed_ms
+            failing_test: ""
+            reason: reason.clone()
+            diff: site.diff.clone()
+            reaching_tests: 0
+        }
+        .NeedsNativeFallback { reason } => MutantRecord {
+            id: site.id.clone()
+            file: site.file.clone()
+            line: site.line
+            col: site.col
+            op: site.op.clone()
+            fn_name: site.fn_name.clone()
+            original: site.original.clone()
+            replacement: site.replacement.clone()
+            description: site.description.clone()
+            status: MutantStatus.Unviable.as_str()
+            untested: false
+            engine_used: eng
+            elapsed_ms
+            failing_test: ""
+            reason: reason.clone()
+            diff: site.diff.clone()
+            reaching_tests: 0
+        }
+        .ToolFailure { reason } => fail Fault.toolchain("mutant ${site.id} execution error: $reason")
+    }
+}
+
+/// Build `blood test` argv for one mutant.
+/// When `engine == "auto"`, omits `--engine` and relies on `BLOOD_TEST_VM=1` in child env so
+/// `Pure` tests run on the fast VM lane while `HostEffectful` tests run natively in one pass.
+priv fn build_mutant_test_args(engine: str, timeout_sec: u64, rel_file: str, full_suite: bool) -> Vec<str> {
+    let args: Vec<str> = if engine == "auto" {
+        ["test", "-x", "--timeout", "$timeout_sec", "--json"]
+    } else {
+        ["test", "--engine", engine.clone(), "-x", "--timeout", "$timeout_sec", "--json"]
+    }
+    if !full_suite {
+        args.push("--all-reaching")
+        args.push(rel_file.clone())
+    }
+    args
+}
+
+/// Allocate an isolated scratch directory strictly outside `target_root`.
+priv fn create_scratch_dir(
+    custom: Option<str>,
+    target_root: str,
+) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    match custom {
+        .Some(custom_dir) => {
+            std.sys.Fs.make_dir_all(custom_dir) catch {
+                std.sys.IoError { .. } => fail Fault.io("failed to create scratch dir '$custom_dir'")
+            }
+            let canon_custom = std.sys.Fs.resolve(custom_dir) catch {
+                std.sys.IoError { .. } => fail Fault.io("failed to resolve scratch dir '$custom_dir'")
+            }
+            if std.path.is_under_in(std.path.host_flavor(), canon_custom, target_root) {
+                fail Fault.confinement("scratch directory '$canon_custom' must be outside target repo '$target_root'")
+            }
+            std.r#test.TempDir.new_in(canon_custom, "blood-mutate-") catch {
+                std.sys.IoError { .. } => fail Fault.io("failed to create scratch subdir under '$canon_custom'")
+            }
+        }
+        .None => {
+            let td = std.r#test.TempDir.with_prefix("blood-mutate-") catch {
+                std.sys.IoError { .. } => fail Fault.io("failed to create temporary scratch directory")
+            }
+            if std.path.is_under_in(std.path.host_flavor(), td.path(), target_root) {
+                std.r#test.TempDir.close_quiet(move td)
+                fail Fault.confinement("temporary scratch directory landed inside target repo '$target_root'")
+            }
+            td
+        }
+    }
+}
+
+/// Execute full isolated mutation testing run (`blood-mutate run`).
+pub fn execute_run(config: RunConfig) -> MutationReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault } {
+    let t_start_ns = std.sys.Clock.now()
+    let target_root = validate_target_package(config.plan.target_dir)?
+    let blood_bin = resolve_blood_binary(config.blood_bin)?
+    let toolchain_ver = query_blood_version(blood_bin)
+    let plan = execute_plan(config.plan)?
+
+    // Empty plan (e.g., --diff with zero changed .blood lines) succeeds cleanly without running tests.
+    if plan.mutants.is_empty() {
+        let elapsed_ms = (std.sys.Clock.now() - t_start_ns) / 1_000_000
+        return MutationReport {
+            toolchain: toolchain_ver
+            target_root
+            engine: config.engine.as_str()
+            control: ControlSummary {
+                ok: true
+                engine: config.engine.as_str()
+                elapsed_ms: 0
+                listed_tests: 0
+                passed_tests: 0
+            }
+            summary: summarize_records([], plan.skipped_count, elapsed_ms, config.timeout_as_killed)
+            mutants: []
+        }
+    }
+
+    // Create isolated scratch root strictly OUTSIDE target_root.
+    let td = create_scratch_dir(config.scratch_dir, target_root)?
+    let scratch_root = td.path()
+
+    // Guarantee cleanup of scratch root unless `--keep-scratch` is explicitly set.
+    defer {
+        if config.keep_scratch {
+            let _ = std.r#test.TempDir.keep(move td)
+        } else {
+            std.r#test.TempDir.close_quiet(move td)
+        }
+    }
+
+    let ctrl_dir = std.path.join(scratch_root, "control")
+    let ctrl_db = std.path.join(scratch_root, "db_control")
+    copy_tree_clean(target_root, ctrl_dir, true)?
+
+    // Green control gate on clean scratch copy
+    let (ctrl_summary, first_engine) = run_control_baseline(blood_bin, ctrl_dir, ctrl_db, config.engine, 60_000)?
+
+    // Per-mutant timeout scaled off control wall time
+    let mutant_timeout_ms: u64 = match config.timeout_ms {
+        .Some(ms) => if ms < 1_000 { 1_000 } else { ms }
+        .None => {
+            let scaled = (ctrl_summary.elapsed_ms.to_f64() * config.timeout_multiplier).to_u64()
+            if scaled < config.min_timeout_ms { config.min_timeout_ms } else { scaled }
+        }
+    }
+    let per_test_timeout_sec: u64 = {
+        let s = (mutant_timeout_ms + 999) / 1_000
+        if s < 2 { 2 } else { s }
+    }
+
+    // Cache clean source contents for every file touched by selected mutants
+    let clean_sources: Map<str, str> = Map.new()
+    for site in plan.mutants {
+        if !clean_sources.contains(site.file) {
+            let cpath = std.path.join(ctrl_dir, site.file)
+            let txt = std.sys.Fs.read_text(cpath) catch {
+                _ => fail Fault.io("failed to read control copy '$cpath'")
+            }
+            clean_sources.insert(site.file.clone(), txt)
+        }
+    }
+
+    // Provision `workers` isolated scratch copies + seeded control DBs
+    let requested_jobs = if config.jobs == 0 { 1 } else { config.jobs }
+    let workers = if requested_jobs > plan.mutants.len() { plan.mutants.len() } else { requested_jobs }
+    let worker_repos: Vec<str> = []
+    let worker_dbs: Vec<str> = []
+    for w in 0..workers {
+        let wroot = std.path.join(scratch_root, "w_$w")
+        let wrepo = std.path.join(wroot, "repo")
+        let wdb = std.path.join(wroot, "db")
+        copy_tree_clean(ctrl_dir, wrepo, false)?
+        if (std.sys.Fs.exists(ctrl_db) ?? false) {
+            copy_tree_clean(ctrl_db, wdb, false)?
+        }
+        worker_repos.push(wrepo)
+        worker_dbs.push(wdb)
+    }
+
+    // Execute mutants in parallel waves of size `workers` using `std.sys.run_batch`
+    let records: Vec<MutantRecord> = []
+    let total_m = plan.mutants.len()
+    let cursor: u64 = 0
+
+    while cursor < total_m {
+        let wave_end = if cursor + workers < total_m { cursor + workers } else { total_m }
+        let wave_len = wave_end - cursor
+        let cmds: Vec<std.sys.Command> = []
+
+        // 1. Write mutated files into each worker's isolated scratch copy
+        for slot in 0..wave_len {
+            let site = plan.mutants[cursor + slot]
+            let clean_src = clean_sources.get_view(site.file) ?? ""
+            let mutated_src = apply_mutation_bytes(clean_src.to_owned(), site.start_byte, site.end_byte, site.replacement)?
+            let target_file = std.path.join(worker_repos[slot], site.file)
+            std.sys.write_text(target_file, mutated_src) catch {
+                std.sys.IoError { .. } => fail Fault.io("failed to write mutated scratch file '$target_file'")
+            }
+            let args = build_mutant_test_args(first_engine, per_test_timeout_sec, site.file, config.full_suite)
+            let env_vars = build_worker_env(true, first_engine == "auto")
+            cmds.push(build_blood_command(
+                blood_bin,
+                worker_repos[slot],
+                worker_dbs[slot],
+                args.view_of(),
+                mutant_timeout_ms + 5_000,
+                move env_vars,
+            ))
+        }
+
+        // 2. Run wave concurrently
+        let outputs = std.sys.run_batch(cmds, workers) catch {
+            std.sys.IoError { .. } => fail Fault.toolchain("failed to run parallel mutation batch")
+        }
+
+        // 3. Classify primary wave & collect any `--engine auto` VM->native fallbacks
+        let wave_outcomes: Vec<ClassifiedOutcome> = []
+        let wave_engines: Vec<str> = []
+        let wave_ms: Vec<u64> = []
+        let fallback_slots: Vec<u64> = []
+        let fallback_cmds: Vec<std.sys.Command> = []
+
+        for slot in 0..wave_len {
+            let out = outputs[slot]
+            let elapsed = out.elapsed_ms
+            let cls = classify_blood_test_output(out, config.engine, first_engine)
+            if cls is .NeedsNativeFallback { .. } {
+                let site = plan.mutants[cursor + slot]
+                let nargs = build_mutant_test_args("native", per_test_timeout_sec, site.file, config.full_suite)
+                let nenv = build_worker_env(true, false)
+                fallback_slots.push(slot)
+                fallback_cmds.push(build_blood_command(
+                    blood_bin,
+                    worker_repos[slot],
+                    worker_dbs[slot],
+                    nargs.view_of(),
+                    mutant_timeout_ms + 15_000,
+                    move nenv,
+                ))
+            }
+            wave_outcomes.push(move cls)
+            wave_engines.push(first_engine.clone())
+            wave_ms.push(elapsed)
+        }
+
+        // 4. Run native fallbacks (while mutated files are still in place!)
+        if !fallback_cmds.is_empty() {
+            let fb_outs = std.sys.run_batch(fallback_cmds, workers) catch {
+                std.sys.IoError { .. } => fail Fault.toolchain("failed to run native fallback mutation batch")
+            }
+            for fi in 0..fallback_slots.len() {
+                let slot = fallback_slots[fi]
+                let fb_out = fb_outs[fi]
+                let fb_elapsed = fb_out.elapsed_ms
+                let fb_cls = classify_blood_test_output(fb_out, .Native, "native")
+                wave_outcomes[slot] = move fb_cls
+                wave_engines[slot] = "native"
+                wave_ms[slot] = wave_ms[slot] + fb_elapsed
+            }
+        }
+
+        // 5. Atomically restore ONLY the single mutated file per worker and record outcomes
+        for slot in 0..wave_len {
+            let site = plan.mutants[cursor + slot]
+            let clean_src = clean_sources.get_view(site.file) ?? ""
+            let target_file = std.path.join(worker_repos[slot], site.file)
+            std.sys.write_text(target_file, clean_src.to_owned()) catch {
+                std.sys.IoError { .. } => fail Fault.io("failed to restore scratch file '$target_file'")
+            }
+            let rec = make_record(site, wave_outcomes[slot], wave_engines[slot], wave_ms[slot])?
+            records.push(move rec)
+        }
+
+        cursor = wave_end
+    }
+
+    let elapsed_ms = (std.sys.Clock.now() - t_start_ns) / 1_000_000
+    let summary = summarize_records(records.view_of(), plan.skipped_count, elapsed_ms, config.timeout_as_killed)
+
+    MutationReport {
+        toolchain: toolchain_ver
+        target_root
+        engine: config.engine.as_str()
+        control: ctrl_summary
+        summary
+        mutants: records
+    }
+}

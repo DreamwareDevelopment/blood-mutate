@@ -1,0 +1,929 @@
+/// Blood-aware mutation site discovery across 6 high-signal operator families:
+///   rel   - relational boundaries (<, <=, >, >=, ==, !=) with generic <...> disambiguation
+///   bool  - boolean connectives & literals (&&, ||, true, false)
+///   neg   - prefix unary negation removal (!expr -> expr)
+///   arith - arithmetic operators (+, -, *, /, %, +=, -=) excluding unary minus and ->
+///   lit   - boundary integer literals (0 <-> 1) outside patterns, tuple indices, and type brackets
+///   ret   - type-guided early return / simple function body replacements
+namespace blood_mutate
+
+/// Parsed executable function body span inside a source file.
+priv struct FunctionSpan {
+    pub name: str
+    pub return_type: str
+    pub body_open: u64
+    pub body_close: u64
+}
+
+/// Skip all non-newline tokens backward to find the previous significant token index.
+priv fn prev_sig(tokens: [Token], idx: u64) -> Option<u64> {
+    if idx == 0 {
+        return .None
+    }
+    let j = idx - 1
+    loop {
+        if tokens[j].kind != .Newline {
+            return .Some(j)
+        }
+        if j == 0 {
+            return .None
+        }
+        j -= 1
+    }
+}
+
+/// Skip all non-newline tokens forward to find the next significant token index.
+priv fn next_sig(tokens: [Token], idx: u64) -> Option<u64> {
+    let j = idx + 1
+    while j < tokens.len {
+        if tokens[j].kind != .Newline {
+            return .Some(j)
+        }
+        j += 1
+    }
+    .None
+}
+
+/// Find the matching closing delimiter (`}`, `)`, `]`) for an opener at `open_idx`.
+priv fn find_matching_delim(source: str, tokens: [Token], open_idx: u64, open_ch: str, close_ch: str) -> Option<u64> {
+    let depth: u64 = 0
+    for i in open_idx..tokens.len {
+        let t = tokens[i]
+        if t.kind != .Punct {
+            continue
+        }
+        let txt = token_text(source, t)
+        if txt == open_ch {
+            depth += 1
+        } else if txt == close_ch {
+            if depth <= 1 {
+                return .Some(i)
+            }
+            depth -= 1
+        }
+    }
+    .None
+}
+
+/// Identify executable `fn` bodies and skip `test "..." { ... }` blocks and type/trait headers.
+priv fn discover_function_spans(source: str, tokens: [Token]) -> Vec<FunctionSpan> {
+    let spans: Vec<FunctionSpan> = []
+    let i: u64 = 0
+    let brace_depth: u64 = 0
+    let n = tokens.len
+
+    while i < n {
+        let t = tokens[i]
+        let txt = token_text(source, t)
+
+        if t.kind == .Punct && txt == "{" {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if t.kind == .Punct && txt == "}" {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            i += 1
+            continue
+        }
+
+        // Skip inline `test "..." { ... }` blocks completely.
+        if brace_depth == 0 && t.kind == .Keyword && txt == "test" {
+            let j = i + 1
+            while j < n {
+                if tokens[j].kind == .Punct && token_text(source, tokens[j]) == "{" {
+                    match find_matching_delim(source, tokens, j, "{", "}") {
+                        .Some(close_idx) => {
+                            i = close_idx + 1
+                            break
+                        }
+                        .None => {
+                            i = n
+                            break
+                        }
+                    }
+                }
+                j += 1
+            }
+            if j >= n {
+                i = n
+            }
+            continue
+        }
+
+        // Skip trait/service/struct/enum/layer declarations without bodies or outside impls;
+        // allow `fn` inside `impl` / `layer` (brace_depth <= 1).
+        if brace_depth <= 1 && t.kind == .Keyword && txt == "fn" {
+            // Check previous token is not `:` or `,` or `(` (which means `fn(T) -> R` function type!).
+            let is_fn_type = match prev_sig(tokens, i) {
+                .Some(p) => {
+                    let pt = token_text(source, tokens[p])
+                    pt == ":" || pt == "(" || pt == "," || pt == "->" || pt == "<" || pt == "="
+                }
+                .None => false
+            }
+            if is_fn_type {
+                i += 1
+                continue
+            }
+
+            // Read function name (possibly qualified `Type.method`)
+            let name_buf = std.bytes.Bytes.new()
+            let j = i + 1
+            while j < n && tokens[j].kind == .Newline {
+                j += 1
+            }
+            while j < n {
+                let nt = tokens[j]
+                let ntxt = token_text(source, nt)
+                if nt.kind == .Ident || (nt.kind == .Punct && ntxt == ".") {
+                    name_buf.push_str(ntxt)
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            let fn_name = name_buf.to_str() ?? ""
+            if fn_name.is_empty() {
+                i += 1
+                continue
+            }
+
+            // Skip optional generic params `<...>` on fn header
+            if j < n && tokens[j].kind == .Op && token_text(source, tokens[j]) == "<" {
+                let gdepth: u64 = 0
+                while j < n {
+                    let gtxt = token_text(source, tokens[j])
+                    if gtxt == "<" {
+                        gdepth += 1
+                    } else if gtxt == ">" {
+                        if gdepth <= 1 {
+                            j += 1
+                            break
+                        }
+                        gdepth -= 1
+                    } else if gtxt == ">>" {
+                        if gdepth <= 2 {
+                            j += 1
+                            break
+                        }
+                        gdepth -= 2
+                    } else if gtxt == "{" || gtxt == "(" {
+                        break
+                    }
+                    j += 1
+                }
+            }
+
+            // Require parameter list `(...)`
+            while j < n && tokens[j].kind == .Newline {
+                j += 1
+            }
+            if j >= n || tokens[j].kind != .Punct || token_text(source, tokens[j]) != "(" {
+                i += 1
+                continue
+            }
+            let .Some(param_close) = find_matching_delim(source, tokens, j, "(", ")") else {
+                i += 1
+                continue
+            }
+            j = param_close + 1
+
+            // Parse optional return type (`-> Type`) and skip `needs { ... }`, `fails { ... }`,
+            // `from { ... }`, `requires ...`, `ensures { ... }` before the body `{`.
+            let ret_type = ""
+            let body_open: Option<u64> = .None
+            while j < n {
+                let ht = tokens[j]
+                let htxt = token_text(source, ht)
+                if ht.kind == .Newline {
+                    // Check if next significant token starts a new top-level decl (bodiless trait op)
+                    match next_sig(tokens, j) {
+                        .Some(nx) => {
+                            let nxt = tokens[nx]
+                            let nxtxt = token_text(source, nxt)
+                            if nxt.kind == .Keyword && (nxtxt == "fn" || nxtxt == "pub" || nxtxt == "priv" || nxtxt == "struct" || nxtxt == "enum" || nxtxt == "trait" || nxtxt == "service" || nxtxt == "impl" || nxtxt == "test") {
+                                break
+                            }
+                            if nxt.kind == .Punct && (nxtxt == "}" || nxtxt == "@") {
+                                break
+                            }
+                        }
+                        .None => break
+                    }
+                    j += 1
+                    continue
+                }
+                if ht.kind == .Op && htxt == "->" {
+                    j += 1
+                    let rbuf = std.bytes.Bytes.new()
+                    let angle: u64 = 0
+                    let paren: u64 = 0
+                    let brack: u64 = 0
+                    while j < n {
+                        let rt = tokens[j]
+                        let rtxt = token_text(source, rt)
+                        if angle == 0 && paren == 0 && brack == 0 {
+                            if rt.kind == .Newline {
+                                break
+                            }
+                            if rt.kind == .Punct && rtxt == "{" {
+                                break
+                            }
+                            if rt.kind == .Keyword && (rtxt == "needs" || rtxt == "fails" || rtxt == "from" || rtxt == "requires" || rtxt == "ensures" || rtxt == "where") {
+                                break
+                            }
+                        }
+                        if rtxt == "<" { angle += 1 }
+                        else if rtxt == ">" && angle > 0 { angle -= 1 }
+                        else if rtxt == ">>" && angle >= 2 { angle -= 2 }
+                        else if rtxt == "(" { paren += 1 }
+                        else if rtxt == ")" && paren > 0 { paren -= 1 }
+                        else if rtxt == "[" { brack += 1 }
+                        else if rtxt == "]" && brack > 0 { brack -= 1 }
+                        rbuf.push_str(rtxt)
+                        j += 1
+                    }
+                    ret_type = (rbuf.to_str() ?? "").trim()
+                    continue
+                }
+                if ht.kind == .Keyword && (htxt == "needs" || htxt == "fails" || htxt == "from" || htxt == "ensures") {
+                    j += 1
+                    while j < n && tokens[j].kind == .Newline { j += 1 }
+                    if j < n && tokens[j].kind == .Punct && token_text(source, tokens[j]) == "{" {
+                        match find_matching_delim(source, tokens, j, "{", "}") {
+                            .Some(cl) => j = cl + 1
+                            .None => break
+                        }
+                    }
+                    continue
+                }
+                if ht.kind == .Keyword && (htxt == "requires" || htxt == "where") {
+                    j += 1
+                    let pd: u64 = 0
+                    while j < n {
+                        let wt = tokens[j]
+                        let wtxt = token_text(source, wt)
+                        if pd == 0 && wt.kind == .Punct && wtxt == "{" {
+                            break
+                        }
+                        if pd == 0 && wt.kind == .Keyword && (wtxt == "needs" || wtxt == "fails" || wtxt == "from" || wtxt == "ensures" || wtxt == "requires") {
+                            break
+                        }
+                        if wtxt == "(" { pd += 1 }
+                        else if wtxt == ")" && pd > 0 { pd -= 1 }
+                        j += 1
+                    }
+                    continue
+                }
+                if ht.kind == .Punct && htxt == "{" {
+                    body_open = .Some(j)
+                    break
+                }
+                if ht.kind == .Punct && (htxt == ";" || htxt == "}") {
+                    break
+                }
+                j += 1
+            }
+
+            if body_open is .Some(bopen) {
+                if find_matching_delim(source, tokens, bopen, "{", "}") is .Some(bclose) {
+                    spans.push(FunctionSpan {
+                        name: fn_name
+                        return_type: ret_type
+                        body_open: bopen
+                        body_close: bclose
+                    })
+                    i = bclose + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+
+    spans
+}
+
+/// Check if an ASCII identifier starts with an uppercase letter (Blood type convention).
+priv fn starts_uppercase(word: view str) -> bool {
+    let b: [u8] = word
+    b.len > 0 && b[0] >= 'A' && b[0] <= 'Z'
+}
+
+/// Precompute which `<`, `>`, and `>>` token indices inside a function body are generic
+/// type-argument delimiters rather than relational comparison operators.
+priv fn mark_generic_angle_tokens(source: str, tokens: [Token], start_idx: u64, end_idx: u64) -> Set<u64> {
+    let marked: Set<u64> = Set.new()
+    let i = start_idx
+    while i < end_idx {
+        let t = tokens[i]
+        if t.kind == .Op && token_text(source, t) == "<" {
+            // Candidate generic opener if preceded by an identifier, `]` or `:`
+            // AND followed by a type-like token (UpperCase ident, primitive, `view`, `[`, `(`, `?`).
+            let prev_ok = match prev_sig(tokens, i) {
+                .Some(p) => {
+                    let pt = tokens[p]
+                    let ptxt = token_text(source, pt)
+                    if pt.kind == .Ident {
+                        // Either uppercase type (`Vec<T>`) or turbofish after dot/path (`decode<T>`, `Vec.new<T>`)
+                        if starts_uppercase(ptxt) {
+                            true
+                        } else {
+                            match prev_sig(tokens, p) {
+                                .Some(pp) => token_text(source, tokens[pp]) == "."
+                                .None => false
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .None => false
+            }
+
+            let next_ok = match next_sig(tokens, i) {
+                .Some(nx) => {
+                    let nt = tokens[nx]
+                    let ntxt = token_text(source, nt)
+                    if nt.kind == .Ident {
+                        starts_uppercase(ntxt)
+                            || ntxt == "str" || ntxt == "bool" || ntxt == "u8" || ntxt == "u16"
+                            || ntxt == "u32" || ntxt == "u64" || ntxt == "i8" || ntxt == "i16"
+                            || ntxt == "i32" || ntxt == "i64" || ntxt == "f32" || ntxt == "f64"
+                            || ntxt == "usize" || ntxt == "isize"
+                    } else if nt.kind == .Keyword {
+                        ntxt == "view" || ntxt == "fn"
+                    } else if nt.kind == .Punct {
+                        ntxt == "[" || ntxt == "(" || ntxt == "?"
+                    } else {
+                        false
+                    }
+                }
+                .None => false
+            }
+
+            if prev_ok && next_ok {
+                // Scan forward for balanced `>` / `>>` without hitting expression-only tokens.
+                let depth: u64 = 1
+                let paren: u64 = 0
+                let brack: u64 = 0
+                let j = i + 1
+                let matched_tokens: Vec<u64> = [i]
+                let ok = true
+                while j < end_idx && depth > 0 {
+                    let jt = tokens[j]
+                    let jtxt = token_text(source, jt)
+                    if jt.kind == .Newline || jt.kind == .StringLit || jt.kind == .CharLit {
+                        ok = false
+                        break
+                    }
+                    if jtxt == "{" || jtxt == "}" || jtxt == ";"
+                        || jtxt == "&&" || jtxt == "||" || jtxt == "==" || jtxt == "!="
+                        || jtxt == "<=" || jtxt == ">=" || jtxt == "=" || jtxt == "=>"
+                    {
+                        ok = false
+                        break
+                    }
+                    if jt.kind == .Keyword && jtxt != "view" && jtxt != "fn" && jtxt != "move" && jtxt != "mut" {
+                        ok = false
+                        break
+                    }
+                    if jtxt == "(" { paren += 1 }
+                    else if jtxt == ")" {
+                        if paren == 0 { ok = false; break }
+                        paren -= 1
+                    } else if jtxt == "[" { brack += 1 }
+                    else if jtxt == "]" {
+                        if brack == 0 { ok = false; break }
+                        brack -= 1
+                    } else if paren == 0 && brack == 0 && jtxt == "<" {
+                        depth += 1
+                        matched_tokens.push(j)
+                    } else if paren == 0 && brack == 0 && jtxt == ">" {
+                        depth -= 1
+                        matched_tokens.push(j)
+                    } else if paren == 0 && brack == 0 && jtxt == ">>" {
+                        if depth >= 2 {
+                            depth -= 2
+                        } else {
+                            depth = 0
+                        }
+                        matched_tokens.push(j)
+                    }
+                    j += 1
+                }
+                if ok && depth == 0 {
+                    for idx in matched_tokens {
+                        let _ = marked.insert(idx)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    marked
+}
+
+/// Mark token indices inside `match`/`catch` arm patterns (between arm start and `=>`)
+/// and inside `@attribute(...)` invocations so patterns/attributes are not mutated.
+priv fn mark_excluded_body_tokens(source: str, tokens: [Token], start_idx: u64, end_idx: u64) -> Set<u64> {
+    let excluded: Set<u64> = Set.new()
+    let i = start_idx
+    while i < end_idx {
+        let t = tokens[i]
+        let txt = token_text(source, t)
+
+        // Exclude `@attr(...)`
+        if t.kind == .Punct && txt == "@" {
+            let _ = excluded.insert(i)
+            let j = i + 1
+            while j < end_idx && (tokens[j].kind == .Ident || token_text(source, tokens[j]) == ".") {
+                let _ = excluded.insert(j)
+                j += 1
+            }
+            if j < end_idx && token_text(source, tokens[j]) == "(" {
+                match find_matching_delim(source, tokens, j, "(", ")") {
+                    .Some(cl) => {
+                        for k in j..(cl + 1) {
+                            let _ = excluded.insert(k)
+                        }
+                        i = cl + 1
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+            i = j
+            continue
+        }
+
+        // Exclude pattern tokens before `=>` inside `match`/`catch` blocks.
+        // Heuristic: whenever we see `=>` at index `i`, scan backward on the same arm
+        // to the preceding `{`, `,`, or newline (stopping before any `if` guard!), and mark
+        // the pattern tokens so `0 =>`, `1 =>`, `true =>`, `false =>` are skipped while guard
+        // expressions (`x if x > 0 =>`) remain mutable!
+        if t.kind == .Op && txt == "=>" {
+            // Check if this is a closure `{ x => ... }` vs match arm: marking pattern tokens
+            // before `=>` only suppresses `0`/`1`/`true`/`false`/`|` in match arms and does
+            // not affect closure parameter names (which aren't mutated anyway).
+            let j = i
+            let paren: u64 = 0
+            let brack: u64 = 0
+            let brace: u64 = 0
+            let guard_if: Option<u64> = .None
+            while j > start_idx {
+                j -= 1
+                let jt = tokens[j]
+                let jtxt = token_text(source, jt)
+                if jt.kind == .Newline && paren == 0 && brack == 0 && brace == 0 {
+                    break
+                }
+                if jtxt == ")" { paren += 1 }
+                else if jtxt == "(" {
+                    if paren == 0 { break }
+                    paren -= 1
+                } else if jtxt == "]" { brack += 1 }
+                else if jtxt == "[" {
+                    if brack == 0 { break }
+                    brack -= 1
+                } else if jtxt == "}" { brace += 1 }
+                else if jtxt == "{" {
+                    if brace == 0 { break }
+                    brace -= 1
+                } else if paren == 0 && brack == 0 && brace == 0 && jtxt == "," {
+                    break
+                } else if paren == 0 && brack == 0 && brace == 0 && jt.kind == .Keyword && jtxt == "if" {
+                    guard_if = .Some(j)
+                }
+            }
+            let pat_end = match guard_if {
+                .Some(gi) => gi
+                .None => i
+            }
+            for k in (j + 1)..pat_end {
+                let _ = excluded.insert(k)
+            }
+        }
+
+        // Exclude type annotations after `:` in `let x: Type = ...` or struct fields up to `=`, `,`, `)`, newline
+        // (prevents mutating array lengths like `[u8; 1]` or generic types inside annotations).
+        if t.kind == .Punct && txt == "[" {
+            // Check if inside `[T; N]` fixed-array type: mark the `; N` count literal if `N` is 0 or 1.
+            if find_matching_delim(source, tokens, i, "[", "]") is .Some(cl) {
+                let k = i + 1
+                while k < cl {
+                    if token_text(source, tokens[k]) == ";" {
+                        for m in (k + 1)..cl {
+                            let _ = excluded.insert(m)
+                        }
+                        break
+                    }
+                    k += 1
+                }
+            }
+        }
+
+        i += 1
+    }
+    excluded
+}
+
+/// True when the token before an operator implies prefix/unary position rather than binary infix.
+priv fn is_prefix_position(source: str, tokens: [Token], idx: u64) -> bool {
+    match prev_sig(tokens, idx) {
+        .None => true
+        .Some(p) => {
+            let pt = tokens[p]
+            let ptxt = token_text(source, pt)
+            if pt.kind == .Op {
+                true
+            } else if pt.kind == .Keyword {
+                ptxt != "true" && ptxt != "false"
+            } else if pt.kind == .Punct {
+                ptxt == "(" || ptxt == "[" || ptxt == "{" || ptxt == "," || ptxt == ":" || ptxt == ";"
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Suggest type-guided replacement expression(s) for a return type signature string.
+priv fn return_replacements_for_type(ret_type: str) -> Vec<str> {
+    if ret_type == "bool" {
+        return ["false", "true"]
+    }
+    if ret_type.starts_with("Option<") || ret_type.starts_with("std.Option<") {
+        return [".None"]
+    }
+    if ret_type == "str" {
+        return ["\"\""]
+    }
+    if ret_type == "u8" || ret_type == "u16" || ret_type == "u32" || ret_type == "u64"
+        || ret_type == "i8" || ret_type == "i16" || ret_type == "i32" || ret_type == "i64"
+        || ret_type == "usize" || ret_type == "isize"
+    {
+        return ["0", "1"]
+    }
+    []
+}
+
+/// Descriptive payload for one single-site mutation edit.
+priv struct SiteEdit {
+    pub fn_name: str
+    pub original: str
+    pub replacement: str
+    pub description: str
+}
+
+/// Build a single [[MutantSite]] with stable ID and unified diff.
+priv fn make_site(
+    rel_path: str,
+    source: str,
+    line: u64,
+    col: u64,
+    start_byte: u64,
+    end_byte: u64,
+    op: OperatorKind,
+    edit: SiteEdit,
+    ordinal: u64,
+) -> MutantSite {
+    let op_code = op.code()
+    let id = "$rel_path:$line:$col:$op_code:$ordinal"
+    let diff = format_unified_diff(rel_path, source, start_byte, end_byte, edit.replacement, 2)
+    MutantSite {
+        id
+        file: rel_path.clone()
+        line
+        col
+        start_byte
+        end_byte
+        op: op_code
+        fn_name: edit.fn_name.clone()
+        original: edit.original.clone()
+        replacement: edit.replacement.clone()
+        description: edit.description.clone()
+        diff
+    }
+}
+
+/// Discover all candidate mutation sites in a single Blood source file.
+pub fn discover_file_mutants(
+    rel_path: str,
+    source: str,
+    filter: OperatorFilter,
+) -> Vec<MutantSite> {
+    let lexed = lex_blood(source)
+    let tokens = lexed.tokens.view_of()
+    let spans = discover_function_spans(source, tokens)
+    let sites: Vec<MutantSite> = []
+    let ordinal: u64 = 0
+
+    for fspan in spans {
+        let bstart = fspan.body_open + 1
+        let bend = fspan.body_close
+        if bstart >= bend {
+            continue
+        }
+
+        let generic_angles = mark_generic_angle_tokens(source, tokens, bstart, bend)
+        let excluded = mark_excluded_body_tokens(source, tokens, bstart, bend)
+        let explicit_returns: u64 = 0
+
+        for idx in bstart..bend {
+            let tok = tokens[idx]
+            if tok.kind == .Newline {
+                continue
+            }
+            if lexed.skip_lines.contains(tok.line) || excluded.contains(idx) {
+                continue
+            }
+            let txt = token_text(source, tok)
+
+            // 1. Relational operators (`rel`)
+            if filter.allows(.Rel) && tok.kind == .Op && !generic_angles.contains(idx) {
+                let repl: Option<str> = match txt {
+                    "<" => .Some("<=")
+                    "<=" => .Some("<")
+                    ">" => .Some(">=")
+                    ">=" => .Some(">")
+                    "==" => .Some("!=")
+                    "!=" => .Some("==")
+                    _ => .None
+                }
+                if repl is .Some(r) {
+                    ordinal += 1
+                    let orig = txt.to_owned()
+                    let edit = SiteEdit {
+                        fn_name: fspan.name.clone()
+                        original: orig.clone()
+                        replacement: r.clone()
+                        description: "replace `$orig` with `$r`"
+                    }
+                    sites.push(make_site(rel_path, source, tok.line, tok.col, tok.start, tok.end, .Rel, edit, ordinal))
+                    continue
+                }
+            }
+
+            // 2. Boolean connectives & literals (`bool`)
+            if filter.allows(.Bool) {
+                if tok.kind == .Op && (txt == "&&" || txt == "||") {
+                    let r = if txt == "&&" { "||" } else { "&&" }
+                    ordinal += 1
+                    let orig = txt.to_owned()
+                    let edit = SiteEdit {
+                        fn_name: fspan.name.clone()
+                        original: orig.clone()
+                        replacement: r.clone()
+                        description: "replace `$orig` with `$r`"
+                    }
+                    sites.push(make_site(rel_path, source, tok.line, tok.col, tok.start, tok.end, .Bool, edit, ordinal))
+                    continue
+                }
+                if tok.kind == .Keyword && (txt == "true" || txt == "false") {
+                    let r = if txt == "true" { "false" } else { "true" }
+                    ordinal += 1
+                    let orig = txt.to_owned()
+                    let edit = SiteEdit {
+                        fn_name: fspan.name.clone()
+                        original: orig.clone()
+                        replacement: r.clone()
+                        description: "flip boolean `$orig` to `$r`"
+                    }
+                    sites.push(make_site(rel_path, source, tok.line, tok.col, tok.start, tok.end, .Bool, edit, ordinal))
+                    continue
+                }
+            }
+
+            // 3. Prefix unary negation (`neg`)
+            if filter.allows(.Neg) && tok.kind == .Op && txt == "!" && is_prefix_position(source, tokens, idx) {
+                ordinal += 1
+                let edit = SiteEdit {
+                    fn_name: fspan.name.clone()
+                    original: "!"
+                    replacement: ""
+                    description: "remove unary `!` negation"
+                }
+                sites.push(make_site(rel_path, source, tok.line, tok.col, tok.start, tok.end, .Neg, edit, ordinal))
+                continue
+            }
+
+            // 4. Arithmetic operators (`arith`)
+            if filter.allows(.Arith) && tok.kind == .Op {
+                let is_unary_minus = txt == "-" && is_prefix_position(source, tokens, idx)
+                if !is_unary_minus {
+                    let repl: Option<str> = match txt {
+                        "+" => .Some("-")
+                        "-" => .Some("+")
+                        "*" => .Some("/")
+                        "/" => .Some("*")
+                        "%" => .Some("*")
+                        "+=" => .Some("-=")
+                        "-=" => .Some("+=")
+                        _ => .None
+                    }
+                    if repl is .Some(r) {
+                        ordinal += 1
+                        let orig = txt.to_owned()
+                        let edit = SiteEdit {
+                            fn_name: fspan.name.clone()
+                            original: orig.clone()
+                            replacement: r.clone()
+                            description: "replace `$orig` with `$r`"
+                        }
+                        sites.push(make_site(rel_path, source, tok.line, tok.col, tok.start, tok.end, .Arith, edit, ordinal))
+                        continue
+                    }
+                }
+            }
+
+            // 5. Boundary integer literals `0` <-> `1` (`lit`)
+            if filter.allows(.Lit) && tok.kind == .Number && (txt == "0" || txt == "1") {
+                // Skip tuple field access `.0` / `.1`
+                let after_dot = match prev_sig(tokens, idx) {
+                    .Some(p) => token_text(source, tokens[p]) == "."
+                    .None => false
+                }
+                if !after_dot {
+                    let r = if txt == "0" { "1" } else { "0" }
+                    ordinal += 1
+                    let orig = txt.to_owned()
+                    let edit = SiteEdit {
+                        fn_name: fspan.name.clone()
+                        original: orig.clone()
+                        replacement: r.clone()
+                        description: "replace boundary literal `$orig` with `$r`"
+                    }
+                    sites.push(make_site(rel_path, source, tok.line, tok.col, tok.start, tok.end, .Lit, edit, ordinal))
+                    continue
+                }
+            }
+
+            // 6a. Type-guided explicit `return <expr>` mutations (`ret`)
+            if tok.kind == .Keyword && txt == "return" {
+                explicit_returns += 1
+                if filter.allows(.Ret) && !fspan.return_type.is_empty() {
+                    // Find end of return expression (same line or balanced parens/brackets up to newline or `}`)
+                    let expr_start_idx = idx + 1
+                    if expr_start_idx < bend && tokens[expr_start_idx].kind != .Newline && token_text(source, tokens[expr_start_idx]) != "}" {
+                        let e = expr_start_idx
+                        let pdepth: u64 = 0
+                        let bdepth: u64 = 0
+                        let cdepth: u64 = 0
+                        while e < bend {
+                            let et = tokens[e]
+                            let etxt = token_text(source, et)
+                            if pdepth == 0 && bdepth == 0 && cdepth == 0 {
+                                if et.kind == .Newline || etxt == "}" || etxt == ";" {
+                                    break
+                                }
+                            }
+                            if etxt == "(" { pdepth += 1 }
+                            else if etxt == ")" && pdepth > 0 { pdepth -= 1 }
+                            else if etxt == "[" { bdepth += 1 }
+                            else if etxt == "]" && bdepth > 0 { bdepth -= 1 }
+                            else if etxt == "{" { cdepth += 1 }
+                            else if etxt == "}" && cdepth > 0 { cdepth -= 1 }
+                            e += 1
+                        }
+                        if e > expr_start_idx {
+                            let sb = tokens[expr_start_idx].start
+                            let eb = tokens[e - 1].end
+                            let orig_expr = source[sb..eb].trim()
+                            let repls = return_replacements_for_type(fspan.return_type)
+                            for r in repls {
+                                if orig_expr != r {
+                                    ordinal += 1
+                                    let edit = SiteEdit {
+                                        fn_name: fspan.name.clone()
+                                        original: orig_expr.clone()
+                                        replacement: r.clone()
+                                        description: "replace `return $orig_expr` with `return $r`"
+                                    }
+                                    sites.push(make_site(rel_path, source, tok.line, tok.col, sb, eb, .Ret, edit, ordinal))
+                                    // Bound to 1 type-guided swap per explicit return statement for low noise.
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6b. Bounded function-body replacement for functions without explicit `return` statements
+        if filter.allows(.Ret) && explicit_returns == 0 && !fspan.return_type.is_empty() {
+            let body_tok = tokens[fspan.body_open]
+            if !lexed.skip_lines.contains(body_tok.line) {
+                let inner_start = tokens[fspan.body_open].end
+                let inner_end = tokens[fspan.body_close].start
+                let orig_body = source[inner_start..inner_end].trim()
+                let repls = return_replacements_for_type(fspan.return_type)
+                for r in repls {
+                    if !orig_body.is_empty() && orig_body != r {
+                        ordinal += 1
+                        let edit = SiteEdit {
+                            fn_name: fspan.name.clone()
+                            original: orig_body.clone()
+                            replacement: " $r "
+                            description: "replace body of `${fspan.name}` with `$r`"
+                        }
+                        sites.push(make_site(rel_path, source, body_tok.line, body_tok.col, inner_start, inner_end, .Ret, edit, ordinal))
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    sites
+}
+
+/// Apply deterministic sampling (`--sample`, `--seed`) and sharding (`--shard I/N`)
+/// to a sorted mutant site list. Returns `(selected, skipped_count)`.
+pub fn select_mutants(
+    move sites: Vec<MutantSite>,
+    sample: Option<u64>,
+    seed: u64,
+    shard_index: Option<u64>,
+    shard_total: Option<u64>,
+) -> (Vec<MutantSite>, u64) fails { Fault } {
+    let total = sites.len()
+    let sorted = move sites
+    // Deterministic sort by stable site ID
+    sorted.sort_by { a, b =>
+        if a.id < b.id {
+            Ordering.Less
+        } else if a.id > b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    // Apply sharding first if requested (1-indexed shard_index in 1..=shard_total)
+    let after_shard: Vec<MutantSite> = match shard_index {
+        .Some(si) => {
+            let st = shard_total ?? 0
+            if st == 0 || si == 0 || si > st {
+                fail Fault.invalid_input("invalid shard $si/$st (expected 1 <= I <= N)")
+            }
+            let part: Vec<MutantSite> = []
+            let idx: u64 = 0
+            for item in move sorted {
+                if (idx % st) + 1 == si {
+                    part.push(move item)
+                }
+                idx += 1
+            }
+            part
+        }
+        .None => sorted
+    }
+
+    // Apply deterministic Fisher-Yates sampling via `std.rand.seeded`
+    let selected: Vec<MutantSite> = match sample {
+        .Some(limit) => {
+            if limit >= after_shard.len() {
+                after_shard
+            } else {
+                let rng = std.rand.seeded(seed)
+                let indices: Vec<u64> = []
+                for i in 0..after_shard.len() {
+                    indices.push(i)
+                }
+                let n = indices.len()
+                if n > 1 {
+                    let k = n - 1
+                    while k > 0 {
+                        let pick = rng.below(k + 1)
+                        let tmp = indices[k]
+                        indices[k] = indices[pick]
+                        indices[pick] = tmp
+                        k -= 1
+                    }
+                }
+                let keep: Set<u64> = Set.new()
+                for i in 0..limit {
+                    let _ = keep.insert(indices[i])
+                }
+                let picked: Vec<MutantSite> = []
+                let pos: u64 = 0
+                for item in move after_shard {
+                    if keep.contains(pos) {
+                        picked.push(move item)
+                    }
+                    pos += 1
+                }
+                picked
+            }
+        }
+        .None => after_shard
+    }
+
+    let skipped = total - selected.len()
+    (selected, skipped)
+}

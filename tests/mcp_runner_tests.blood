@@ -1,0 +1,117 @@
+/// MCP path confinement, tool catalog, dispatch, and scratch-isolation tests.
+namespace blood_mutate
+
+test "mcp path confinement blocks traversal control chars and symlink escapes" {
+    provide { std.sys.Host } {
+        let root_td = std.r#test.TempDir.with_prefix("bm-mcp-root-")?
+        defer std.r#test.TempDir.close_quiet(move root_td)
+        let outside_td = std.r#test.TempDir.with_prefix("bm-mcp-out-")?
+        defer std.r#test.TempDir.close_quiet(move outside_td)
+
+        let inside_file = root_td.join("ok.txt")?
+        std.sys.write_text(inside_file, "hello")?
+        let outside_file = outside_td.join("secret.txt")?
+        std.sys.write_text(outside_file, "secret")?
+
+        // Valid relative & absolute paths inside root pass
+        let r1 = resolve_confined_path(root_td.path(), "ok.txt", true)?
+        assert r1.ends_with("/ok.txt")
+        let r2 = resolve_confined_path(root_td.path(), "new_report.json", false)?
+        assert r2.ends_with("/new_report.json")
+
+        // Traversal escape rejected
+        let esc = try resolve_confined_path(root_td.path(), "../secret.txt", false)
+        assert esc.is_err()
+
+        // Absolute path outside root rejected
+        let abs_esc = try resolve_confined_path(root_td.path(), outside_file, true)
+        assert abs_esc.is_err()
+
+        // Control chars / newline rejected
+        let ctl = try resolve_confined_path(root_td.path(), "ok.txt\n../x", false)
+        assert ctl.is_err()
+
+        // Symlink inside root pointing outside root MUST be rejected
+        let sym = root_td.join("escape_link")?
+        std.sys.Fs.symlink(outside_file, sym)?
+        let sym_res = try resolve_confined_path(root_td.path(), "escape_link", true)
+        assert sym_res.is_err()
+    }
+}
+
+test "mcp catalog registers four tools and dispatches plan diff and report" {
+    provide { std.sys.Host } {
+        let catalog = build_mcp_catalog()?
+        let tools = catalog.tools()
+        assert tools.len == 4
+        assert tools[0].name == "blood_mutate_plan"
+        assert tools[1].name == "blood_mutate_run"
+        assert tools[2].name == "blood_mutate_diff"
+        assert tools[3].name == "blood_mutate_report"
+
+        // Create a tiny Blood package inside root_td
+        let td = std.r#test.TempDir.with_prefix("bm-mcp-pkg-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        std.sys.write_text(td.join("package.blood")?, "Package { name: \"tiny\", version: \"0.1.0\", toolchain: \"0.0.28\" }\n")?
+        std.sys.write_text(td.join("calc.blood")?, "pub fn gt(a: i64, b: i64) -> bool {\n    a > b\n}\n")?
+
+        let policy = McpPolicy { root_dir: td.path(), max_jobs: 2 }
+
+        // 1. blood_mutate_plan
+        let plan_res = dispatch_mcp_tool(policy, "blood_mutate_plan", r#"{"dir":".","operators":"rel"}"#)
+        assert !plan_res.is_error()
+        let plan_txt = match plan_res.content[0] {
+            .Text { text } => text
+            _ => ""
+        }
+        let plan = std.json.decode<PlanReport>(plan_txt)?
+        assert plan.total_selected == 1
+        let mid = plan.mutants[0].id.clone()
+
+        // 2. blood_mutate_diff
+        let diff_args = "{\"dir\":\".\",\"mutant_id\":\"$mid\"}"
+        let diff_res = dispatch_mcp_tool(policy, "blood_mutate_diff", diff_args)
+        assert !diff_res.is_error()
+
+        // 3. blood_mutate_report with saved report JSON
+        let sample_rep = MutationReport {
+            toolchain: "blood 0.0.28"
+            target_root: td.path()
+            engine: "vm"
+            control: ControlSummary { ok: true, engine: "vm", elapsed_ms: 100, listed_tests: 1, passed_tests: 1 }
+            summary: ReportSummary { total: 1, killed: 0, survived: 1, unviable: 0, timeout: 0, skipped: 0, untested: 0, kill_rate_pct: .Some(0.0), elapsed_ms: 200 }
+            mutants: [
+                MutantRecord { id: mid, file: "calc.blood", line: 2, col: 7, op: "rel", fn_name: "gt", original: ">", replacement: ">=", description: "replace `>` with `>=`", status: "survived" }
+            ]
+        }
+        let rep_file = td.join("rep.json")?
+        std.sys.write_text(rep_file, format_report_json(sample_rep))?
+
+        let rep_res = dispatch_mcp_tool(policy, "blood_mutate_report", r#"{"report_path":"rep.json","format":"markdown","status":"survived"}"#)
+        assert !rep_res.is_error()
+
+        // 4. Confinement rejection & unknown tool
+        let bad_dir = dispatch_mcp_tool(policy, "blood_mutate_plan", r#"{"dir":"../.."}"#)
+        assert bad_dir.is_error()
+        let bad_tool = dispatch_mcp_tool(policy, "no_such_tool", "{}")
+        assert bad_tool.is_error()
+    }
+}
+
+test "scratch directory cannot be placed inside target repo" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bm-target-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let inner = td.join("nested_scratch")?
+        std.sys.Fs.make_dir_all(inner)?
+        let target = std.sys.Fs.resolve(td.path())?
+        let res = try create_scratch_dir(.Some(inner), target)
+        match move res {
+            .Ok(sub) => {
+                std.r#test.TempDir.close_quiet(move sub)
+                assert false
+            }
+            .Err(_) => {}
+        }
+    }
+}

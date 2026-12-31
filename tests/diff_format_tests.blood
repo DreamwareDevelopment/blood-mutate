@@ -1,0 +1,191 @@
+/// Git diff parsing, unified diff generation, summary math, and output format tests.
+namespace blood_mutate
+
+test "parse_git_diff handles multi-file hunks single lines and pure deletions" {
+    let diff =
+        """
+        diff --git a/src/math.blood b/src/math.blood
+        --- a/src/math.blood
+        +++ b/src/math.blood
+        @@ -4,0 +5,3 @@ pub fn add
+        +    let x = a + b
+        @@ -20 +23 @@
+        +    return true
+        @@ -30,2 +33,0 @@
+        -    let dead = 1
+        diff --git a/src/removed.blood b/src/removed.blood
+        --- a/src/removed.blood
+        +++ /dev/null
+        @@ -1,3 +0,0 @@
+        -pub fn gone() {}
+        """
+    let ds = parse_git_diff(diff)
+    assert !ds.contains_line("src/math.blood", 4)
+    assert ds.contains_line("src/math.blood", 5)
+    assert ds.contains_line("src/math.blood", 6)
+    assert ds.contains_line("src/math.blood", 7)
+    assert !ds.contains_line("src/math.blood", 8)
+    assert ds.contains_line("src/math.blood", 23)
+    assert !ds.contains_line("src/math.blood", 24)
+    // Pure deletion hunk (+33,0) must not mark line 33
+    assert !ds.contains_line("src/math.blood", 33)
+    assert !ds.contains_line("src/removed.blood", 1)
+
+    // Malformed hunk without '+' range must safely produce no lines
+    let no_plus = "+++ b/bad.blood\n@@ -1,2 @@\n-old\n"
+    let ds_bad = parse_git_diff(no_plus)
+    assert !ds_bad.contains_line("bad.blood", 1)
+}
+
+test "apply_mutation_bytes and format_unified_diff" {
+    let src = "pub fn ok(x: i64) -> bool {\n    x >= 18\n}\n"
+    let idx = src.find(">=")?
+    let mutated = apply_mutation_bytes(src, idx, idx + 2, ">")?
+    assert mutated == "pub fn ok(x: i64) -> bool {\n    x > 18\n}\n"
+
+    let bad = try apply_mutation_bytes(src, 100, 102, ">")
+    assert bad.is_err()
+
+    let udiff = format_unified_diff("check.blood", src, idx, idx + 2, ">", 1)
+    assert udiff.contains("--- a/check.blood")
+    assert udiff.contains("+++ b/check.blood")
+    assert udiff.contains("-    x >= 18")
+    assert udiff.contains("+    x > 18")
+
+    // CRLF line endings must strip trailing '\r' cleanly without corrupting diff lines
+    let crlf_src = "pub fn crlf(x: i64) -> bool {\r\n    x >= 5\r\n}\r\n"
+    let cidx = crlf_src.find(">=")?
+    let cdiff = format_unified_diff("crlf.blood", crlf_src, cidx, cidx + 2, ">", 1)
+    assert !cdiff.contains("\r")
+    assert cdiff.contains("-    x >= 5\n")
+    assert cdiff.contains("+    x > 5\n")
+}
+
+test "summarize_records computes strict kill rate excluding unviable and timeouts" {
+    let recs: Vec<MutantRecord> = [
+        MutantRecord { id: "a:1", file: "a.blood", line: 1, col: 1, op: "rel", fn_name: "f", original: "<", replacement: "<=", description: "d", status: "killed" }
+        MutantRecord { id: "a:2", file: "a.blood", line: 2, col: 1, op: "rel", fn_name: "f", original: ">", replacement: ">=", description: "d", status: "killed" }
+        MutantRecord { id: "a:3", file: "a.blood", line: 3, col: 1, op: "bool", fn_name: "f", original: "&&", replacement: "||", description: "d", status: "survived", untested: true }
+        MutantRecord { id: "a:4", file: "a.blood", line: 4, col: 1, op: "arith", fn_name: "f", original: "+", replacement: "-", description: "d", status: "unviable" }
+        MutantRecord { id: "a:5", file: "a.blood", line: 5, col: 1, op: "neg", fn_name: "f", original: "!", replacement: "", description: "d", status: "timeout", reason: "step_budget_exceeded" }
+    ]
+
+    let strict = summarize_records(recs.view_of(), 2, 1234, false)
+    assert strict.total == 7
+    assert strict.killed == 2
+    assert strict.survived == 1
+    assert strict.unviable == 1
+    assert strict.timeout == 1
+    assert strict.skipped == 2
+    assert strict.untested == 1
+    // 2 / (2 + 1) = 66.666...% -> "66.7%"
+    assert format_pct(strict.kill_rate_pct) == "66.7%"
+
+    let with_to = summarize_records(recs.view_of(), 0, 1234, true)
+    // (2 + 1) / (2 + 1 + 1) = 75.0%
+    assert format_pct(with_to.kill_rate_pct) == "75.0%"
+
+    let empty_s = summarize_records([], 0, 10, false)
+    assert format_pct(empty_s.kill_rate_pct) == "N/A"
+}
+
+test "formatters emit valid JSON SARIF 2.1.0 Markdown and Text" {
+    let rec_surv = MutantRecord {
+        id: "math.blood:4:7:rel:1"
+        file: "math.blood"
+        line: 4
+        col: 7
+        op: "rel"
+        fn_name: "clamp"
+        original: ">"
+        replacement: ">="
+        description: "replace `>` with `>=`"
+        status: "survived"
+        engine_used: "vm"
+        elapsed_ms: 210
+        diff: "--- a/math.blood\n+++ b/math.blood\n@@ -4,1 +4,1 @@\n-    x > hi\n+    x >= hi\n"
+    }
+    let rec_kill = MutantRecord {
+        id: "math.blood:2:5:rel:2"
+        file: "math.blood"
+        line: 2
+        col: 5
+        op: "rel"
+        fn_name: "is_adult"
+        original: ">="
+        replacement: ">"
+        description: "replace `>=` with `>`"
+        status: "killed"
+        engine_used: "vm"
+        elapsed_ms: 190
+        failing_test: "adult boundary"
+    }
+    let rec_to = MutantRecord {
+        id: "math.blood:9:8:neg:3"
+        file: "math.blood"
+        line: 9
+        col: 8
+        op: "neg"
+        fn_name: "spin"
+        original: "!"
+        replacement: ""
+        description: "remove unary `!` negation"
+        status: "timeout"
+        engine_used: "vm"
+        elapsed_ms: 2100
+        reason: "step_budget_exceeded"
+    }
+
+    let report = MutationReport {
+        toolchain: "blood 0.0.28"
+        target_root: "/tmp/demo"
+        engine: "auto"
+        control: ControlSummary { ok: true, engine: "vm", elapsed_ms: 700, listed_tests: 5, passed_tests: 5 }
+        summary: ReportSummary { total: 3, killed: 1, survived: 1, unviable: 0, timeout: 1, skipped: 0, untested: 0, kill_rate_pct: .Some(50.0), elapsed_ms: 3000 }
+        mutants: [rec_surv, rec_kill, rec_to]
+    }
+
+    // JSON round-trip
+    let js = format_report_json(report)
+    let decoded = std.json.decode<MutationReport>(js)?
+    assert decoded.summary.killed == 1
+    assert decoded.summary.survived == 1
+    assert decoded.mutants.len() == 3
+
+    // SARIF 2.1.0 validation
+    let sarif_str = format_report_sarif(report)
+    let sarif_val = std.json.Value.parse(sarif_str)?
+    let .Some(ver_v) = sarif_val.get_view("version") else { assert false; return }
+    assert ver_v.as_str_view() == .Some("2.1.0")
+    let .Some(sch_v) = sarif_val.get_view(r"$schema") else { assert false; return }
+    let .Some(sch_s) = sch_v.as_str_view() else { assert false; return }
+    assert sch_s.contains("sarif-2.1.0")
+    let .Some(runs) = sarif_val.get_view("runs") else { assert false; return }
+    assert runs.len() == 1
+    let .Some(run0) = runs.at_view(0) else { assert false; return }
+    let .Some(results) = run0.get_view("results") else { assert false; return }
+    // 1 survived (warning) + 1 timeout (note); killed is NOT emitted as a finding
+    assert results.len() == 2
+    let .Some(r0) = results.at_view(0) else { assert false; return }
+    let .Some(r0_id) = r0.get_view("ruleId") else { assert false; return }
+    let .Some(r0_lvl) = r0.get_view("level") else { assert false; return }
+    assert r0_id.as_str_view() == .Some("blood-mutate/survived/rel")
+    assert r0_lvl.as_str_view() == .Some("warning")
+    let .Some(r1) = results.at_view(1) else { assert false; return }
+    let .Some(r1_id) = r1.get_view("ruleId") else { assert false; return }
+    let .Some(r1_lvl) = r1.get_view("level") else { assert false; return }
+    assert r1_id.as_str_view() == .Some("blood-mutate/timeout")
+    assert r1_lvl.as_str_view() == .Some("note")
+
+    // Markdown & Text summaries
+    let md = format_report_markdown(report)
+    assert md.contains("## blood-mutate Summary")
+    assert md.contains("50.0%")
+    assert md.contains("<details>")
+    assert md.contains("math.blood:4:7")
+
+    let txt = format_report_text(report, true)
+    assert txt.contains("kill_rate=50.0%")
+    assert txt.contains("[SURVIVED]")
+    assert txt.contains("[TIMEOUT]")
+}

@@ -1,0 +1,79 @@
+/// Property-based tests using Blood's `pkg/verify` to prove lexer, byte-edit, and sharding invariants.
+namespace blood_mutate
+
+test "property: lexer produces monotonic in-bounds spans on arbitrary ascii" {
+    let alphabet: [u8] = "abc012<>=!&|+-*/\"'\\#$$(){}[] \n/_"
+    verify.property(seed: 4800, trials: 120) { mut t =>
+        let len = t.pick(80)
+        let b = std.bytes.Bytes.with_capacity(len)
+        for _ in 0..len {
+            let idx = t.pick(alphabet.len)
+            b.push_byte(alphabet[idx])
+        }
+        let src = b.to_str() ?? ""
+        let lexed = lex_blood(src)
+        let prev_end: u64 = 0
+        for tok in lexed.tokens {
+            if tok.start < prev_end || tok.end < tok.start || tok.end > src.len() {
+                return false
+            }
+            prev_end = tok.end
+        }
+        true
+    }
+}
+
+test "property: sharding partitions any mutant list completely without duplicates" {
+    verify.property(seed: 4801, trials: 60) { mut t =>
+        let count = t.pick(25)
+        let total_shards = t.pick(5) + 1
+        let sites: Vec<MutantSite> = []
+        for i in 0..count {
+            sites.push(MutantSite {
+                id: "f.blood:$i:1:rel:$i"
+                file: "f.blood"
+                line: i + 1
+                col: 1
+                start_byte: 0
+                end_byte: 1
+                op: "rel"
+                fn_name: "f"
+                original: "<"
+                replacement: "<="
+                description: "d"
+                diff: ""
+            })
+        }
+        let seen: Set<str> = Set.new()
+        for shard in 1..(total_shards + 1) {
+            let (part, _) = select_mutants(sites.clone(), .None, 1, .Some(shard), .Some(total_shards)) catch {
+                Fault { .. } => return false
+            }
+            for item in part {
+                if !seen.insert(item.id.clone()) {
+                    return false
+                }
+            }
+        }
+        seen.len() == count
+    }
+}
+
+test "property: apply_mutation_bytes preserves exact output byte length" {
+    verify.property(seed: 4802, trials: 80) { mut t =>
+        let n = t.pick(30) + 1
+        let b = std.bytes.Bytes.with_capacity(n)
+        for _ in 0..n {
+            b.push_byte('a')
+        }
+        let src = b.to_str() ?? ""
+        let start = t.pick(n)
+        let span = t.pick(n - start)
+        let end = start + span
+        let repl = if t.pick(2) == 0 { "XYZ" } else { "" }
+        let out = apply_mutation_bytes(src, start, end, repl) catch {
+            Fault { .. } => return false
+        }
+        out.len() == (src.len() - span) + repl.len()
+    }
+}

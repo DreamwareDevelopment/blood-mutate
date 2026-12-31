@@ -1,0 +1,460 @@
+/// Confined pure-Blood stdio MCP server (`pkg/mcp` + `pkg/mcp/stdio`) exposing 4 tools:
+///   - `blood_mutate_plan`   (read-only site discovery)
+///   - `blood_mutate_run`    (isolated scratch-copy execution, never edits live repo)
+///   - `blood_mutate_diff`   (read-only unified diff lookup for a mutant_id)
+///   - `blood_mutate_report` (read-only re-rendering / status filtering of a saved JSON report)
+///
+/// Security boundary: all paths are normalized and symlink-resolved against `--mcp-root DIR`.
+namespace blood_mutate
+
+/// Reject control characters, NUL bytes, and CR/LF in MCP path inputs.
+priv fn has_control_chars(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes {
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+/// True if canonical `target` equals or lies strictly underneath canonical `root`.
+pub fn is_path_within_root(canon_root: str, target: str) -> bool {
+    let norm_root = std.path.normalize(canon_root)
+    let norm_target = std.path.normalize(target)
+    if norm_target == norm_root {
+        return true
+    }
+    std.path.is_under_in(std.path.host_flavor(), norm_target, norm_root)
+}
+
+/// Resolve an MCP path strictly confined within `root_dir` (follows symlinks on existing paths
+/// and verifies the parent directory for new output files).
+pub fn resolve_confined_path(
+    root_dir: str,
+    raw_path: str,
+    must_exist: bool,
+) -> str needs { std.sys.Fs } fails { Fault } {
+    let trimmed = raw_path.trim()
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        fail Fault.confinement("invalid MCP path")
+    }
+    let canon_root = std.sys.Fs.resolve(root_dir) catch {
+        std.sys.IoError { .. } => fail Fault.confinement("MCP root directory '$root_dir' does not exist")
+    }
+    let candidate = if trimmed.starts_with("/") {
+        trimmed
+    } else {
+        std.path.join(canon_root, trimmed)
+    }
+
+    if must_exist {
+        let resolved = std.sys.Fs.resolve(candidate) catch {
+            std.sys.IoError { .. } => fail Fault.confinement("MCP path not found: '$raw_path'")
+        }
+        if !is_path_within_root(canon_root, resolved) {
+            fail Fault.confinement("MCP path '$raw_path' escapes --mcp-root")
+        }
+        return resolved
+    }
+
+    if (std.sys.Fs.exists(candidate) ?? false) {
+        let resolved = std.sys.Fs.resolve(candidate) catch {
+            std.sys.IoError { .. } => fail Fault.confinement("cannot resolve existing output path '$raw_path'")
+        }
+        if !is_path_within_root(canon_root, resolved) {
+            fail Fault.confinement("MCP output path '$raw_path' escapes --mcp-root")
+        }
+        return resolved
+    }
+
+    let parent = std.path.parent(candidate) catch {
+        std.NotFound {} => canon_root.clone()
+    }
+    let resolved_parent = std.sys.Fs.resolve(parent) catch {
+        std.sys.IoError { .. } => fail Fault.confinement("MCP output parent directory does not exist for '$raw_path'")
+    }
+    if !is_path_within_root(canon_root, resolved_parent) {
+        fail Fault.confinement("MCP output directory for '$raw_path' escapes --mcp-root")
+    }
+    let norm = std.path.normalize(candidate)
+    let base = std.path.file_name_in(std.path.host_flavor(), norm) catch {
+        std.NotFound {} => fail Fault.confinement("invalid output filename in '$raw_path'")
+    }
+    if base.is_empty() || base == "." || base == ".." || base.contains("/") {
+        fail Fault.confinement("invalid output filename in '$raw_path'")
+    }
+    std.path.join(resolved_parent, base)
+}
+
+/// Parse CLI flags for `blood-mutate mcp`.
+pub fn parse_mcp_args(args: [str]) -> McpPolicy fails { Fault } {
+    let policy = McpPolicy {}
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--mcp-root" {
+            if i + 1 >= args.len { fail Fault.invalid_input("--mcp-root requires a directory") }
+            policy.root_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--blood" {
+            if i + 1 >= args.len { fail Fault.invalid_input("--blood requires a binary path") }
+            policy.blood_bin = args[i + 1].clone()
+            i += 2
+        } else if a == "--max-jobs" {
+            if i + 1 >= args.len { fail Fault.invalid_input("--max-jobs requires an integer (1..8)") }
+            let n = std.num.parse_u64(args[i + 1]) catch {
+                _ => fail Fault.invalid_input("invalid --max-jobs '${args[i + 1]}'")
+            }
+            if n == 0 || n > 8 {
+                fail Fault.invalid_input("--max-jobs must be in 1..8")
+            }
+            policy.max_jobs = n
+            i += 2
+        } else {
+            fail Fault.invalid_input("unknown mcp option '$a'")
+        }
+    }
+    policy
+}
+
+@derive(std.Json)
+priv struct McpPlanInput {
+    pub dir: Option<str> = .None
+    pub diff_base: Option<str> = .None
+    pub files: Option<Vec<str>> = .None
+    pub excludes: Option<Vec<str>> = .None
+    pub operators: Option<str> = .None
+    pub sample: Option<u64> = .None
+    pub seed: Option<u64> = .None
+    pub shard: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct McpRunInput {
+    pub dir: Option<str> = .None
+    pub diff_base: Option<str> = .None
+    pub files: Option<Vec<str>> = .None
+    pub excludes: Option<Vec<str>> = .None
+    pub operators: Option<str> = .None
+    pub engine: Option<str> = .None
+    pub jobs: Option<u64> = .None
+    pub sample: Option<u64> = .None
+    pub seed: Option<u64> = .None
+    pub shard: Option<str> = .None
+    pub full_suite: Option<bool> = .None
+    pub timeout_ms: Option<u64> = .None
+    pub json_out: Option<str> = .None
+    pub sarif_out: Option<str> = .None
+    pub markdown_out: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct McpDiffInput {
+    pub dir: Option<str> = .None
+    pub mutant_id: str
+}
+
+@derive(std.Json)
+priv struct McpReportInput {
+    pub report_path: str
+    pub format: Option<str> = .None
+    pub status: Option<str> = .None
+    pub show_timeouts: Option<bool> = .None
+}
+
+/// Build the 4-tool MCP catalog with strict input schemas and annotations.
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let ro = mcp.Tool.Annotations {
+        read_only_hint: .Some(true)
+        destructive_hint: .Some(false)
+        idempotent_hint: .Some(true)
+        open_world_hint: .Some(false)
+    }
+    let run_ann = mcp.Tool.Annotations {
+        read_only_hint: .Some(false)
+        destructive_hint: .Some(false)
+        idempotent_hint: .Some(true)
+        open_world_hint: .Some(false)
+    }
+
+    let plan_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"dir":{"type":"string","description":"Package directory relative to --mcp-root (default: '.')"},"diff_base":{"type":"string","description":"Optional git base ref (e.g. 'HEAD' or 'origin/main') to scope to changed lines"},"files":{"type":"array","items":{"type":"string"},"description":"Optional relative .blood file filters"},"excludes":{"type":"array","items":{"type":"string"},"description":"Optional path exclusion patterns"},"operators":{"type":"string","description":"Comma-separated operator filter: rel,bool,neg,arith,lit,ret"},"sample":{"type":"integer","minimum":1,"description":"Deterministic sample size"},"seed":{"type":"integer","minimum":0,"description":"PRNG seed for sampling"},"shard":{"type":"string","description":"1-indexed shard spec I/N (e.g. '1/4')"}},"additionalProperties":false}"#
+    )?
+    let run_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"dir":{"type":"string","description":"Package directory relative to --mcp-root (default: '.')"},"diff_base":{"type":"string","description":"Optional git base ref for --diff scoping"},"files":{"type":"array","items":{"type":"string"}},"excludes":{"type":"array","items":{"type":"string"}},"operators":{"type":"string"},"engine":{"type":"string","enum":["auto","vm","native"]},"jobs":{"type":"integer","minimum":1,"maximum":8},"sample":{"type":"integer","minimum":1},"seed":{"type":"integer","minimum":0},"shard":{"type":"string"},"full_suite":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1000},"json_out":{"type":"string","description":"Optional JSON report output path inside --mcp-root"},"sarif_out":{"type":"string","description":"Optional SARIF 2.1.0 report output path inside --mcp-root"},"markdown_out":{"type":"string","description":"Optional Markdown report output path inside --mcp-root"}},"additionalProperties":false}"#
+    )?
+    let diff_schema = mcp.Schema.parse(
+        r#"{"type":"object","required":["mutant_id"],"properties":{"dir":{"type":"string","description":"Package directory relative to --mcp-root (default: '.')"},"mutant_id":{"type":"string","description":"Exact mutant ID from blood_mutate_plan or blood_mutate_run"}},"additionalProperties":false}"#
+    )?
+    let report_schema = mcp.Schema.parse(
+        r#"{"type":"object","required":["report_path"],"properties":{"report_path":{"type":"string","description":"Path to a saved blood-mutate JSON report inside --mcp-root"},"format":{"type":"string","enum":["text","markdown","sarif","json"]},"status":{"type":"string","enum":["killed","survived","unviable","timeout","all"]},"show_timeouts":{"type":"boolean"}},"additionalProperties":false}"#
+    )?
+
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new(
+            "blood_mutate_plan",
+            "Discover Blood mutation sites in a confined package without editing files or running tests.",
+            move plan_schema,
+        ).with_annotations(ro.clone()),
+        mcp.Tool.new(
+            "blood_mutate_run",
+            "Run isolated scratch-copy mutation testing (green control + strict taxonomy) without touching live repo files.",
+            move run_schema,
+        ).with_annotations(run_ann),
+        mcp.Tool.new(
+            "blood_mutate_diff",
+            "Return exact unified diff and metadata for one mutant_id without executing tests.",
+            move diff_schema,
+        ).with_annotations(ro.clone()),
+        mcp.Tool.new(
+            "blood_mutate_report",
+            "Render or status-filter a saved blood-mutate JSON report as text, markdown, sarif, or json.",
+            move report_schema,
+        ).with_annotations(ro),
+    ]
+
+    mcp.Catalog.new(mcp.Catalog.Spec { tools })?
+}
+
+priv fn build_plan_config_from_mcp(
+    policy: McpPolicy,
+    dir: Option<str>,
+    diff_base: Option<str>,
+    files: Option<Vec<str>>,
+    excludes: Option<Vec<str>>,
+    operators: Option<str>,
+    sample: Option<u64>,
+    seed: Option<u64>,
+    shard: Option<str>,
+) -> PlanConfig needs { std.sys.Fs } fails { Fault } {
+    let resolved_dir = resolve_confined_path(policy.root_dir, dir ?? ".", true)?
+    let ops = match operators {
+        .Some(csv) => OperatorFilter.parse_csv(csv)?
+        .None => OperatorFilter.all()
+    }
+    let shard_idx: Option<u64> = .None
+    let shard_tot: Option<u64> = .None
+    if shard is .Some(sp) {
+        let (si, st) = parse_shard_spec(sp)?
+        shard_idx = .Some(si)
+        shard_tot = .Some(st)
+    }
+    let owned_files: Vec<str> = match files {
+        .Some(fs) => fs.clone()
+        .None => []
+    }
+    let owned_excludes: Vec<str> = match excludes {
+        .Some(es) => es.clone()
+        .None => []
+    }
+    PlanConfig {
+        target_dir: resolved_dir
+        diff_base: diff_base.clone()
+        files: owned_files
+        excludes: owned_excludes
+        operators: ops
+        sample
+        seed: seed ?? 1
+        shard_index: shard_idx
+        shard_total: shard_tot
+        json_output: true
+    }
+}
+
+/// Dispatch one MCP tool call cleanly under `policy`.
+pub fn dispatch_mcp_tool(
+    policy: McpPolicy,
+    tool_name: str,
+    arguments_raw: str,
+) -> mcp.Tool.Result needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if tool_name == "blood_mutate_plan" {
+        let input = std.json.decode<McpPlanInput>(arguments_raw) catch {
+            bad => return mcp.Tool.Result.error(bad.format())
+        }
+        let cfg = build_plan_config_from_mcp(
+            policy, input.dir, input.diff_base, input.files, input.excludes,
+            input.operators, input.sample, input.seed, input.shard,
+        ) catch {
+            Fault { message, .. } => return mcp.Tool.Result.error(message)
+        }
+        let rep = execute_plan(cfg) catch {
+            Fault { message, .. } => return mcp.Tool.Result.error(message)
+        }
+        return mcp.Tool.Result.text(format_plan_json(rep))
+    }
+
+    if tool_name == "blood_mutate_run" {
+        let input = std.json.decode<McpRunInput>(arguments_raw) catch {
+            bad => return mcp.Tool.Result.error(bad.format())
+        }
+        let plan_cfg = build_plan_config_from_mcp(
+            policy, input.dir, input.diff_base, input.files, input.excludes,
+            input.operators, input.sample, input.seed, input.shard,
+        ) catch {
+            Fault { message, .. } => return mcp.Tool.Result.error(message)
+        }
+        let engine = match input.engine {
+            .Some(e) => match EngineMode.parse(e) {
+                .Some(m) => m
+                .None => return mcp.Tool.Result.error("invalid engine '$e'")
+            }
+            .None => EngineMode.Auto
+        }
+        let req_jobs = input.jobs ?? policy.max_jobs
+        let capped_jobs = if req_jobs == 0 {
+            1
+        } else if req_jobs > policy.max_jobs {
+            policy.max_jobs
+        } else {
+            req_jobs
+        }
+
+        let json_out: Option<str> = match input.json_out {
+            .Some(p) => match try resolve_confined_path(policy.root_dir, p, false) {
+                .Ok(rp) => .Some(rp)
+                .Err(Fault { message, .. }) => return mcp.Tool.Result.error(message)
+            }
+            .None => .None
+        }
+        let sarif_out: Option<str> = match input.sarif_out {
+            .Some(p) => match try resolve_confined_path(policy.root_dir, p, false) {
+                .Ok(rp) => .Some(rp)
+                .Err(Fault { message, .. }) => return mcp.Tool.Result.error(message)
+            }
+            .None => .None
+        }
+        let markdown_out: Option<str> = match input.markdown_out {
+            .Some(p) => match try resolve_confined_path(policy.root_dir, p, false) {
+                .Ok(rp) => .Some(rp)
+                .Err(Fault { message, .. }) => return mcp.Tool.Result.error(message)
+            }
+            .None => .None
+        }
+
+        let run_cfg = RunConfig {
+            plan: plan_cfg
+            engine
+            jobs: capped_jobs
+            timeout_ms: input.timeout_ms
+            full_suite: input.full_suite ?? false
+            blood_bin: policy.blood_bin.clone()
+        }
+        let rep = execute_run(run_cfg) catch {
+            Fault { message, .. } => return mcp.Tool.Result.error(message)
+        }
+
+        if json_out is .Some(jp) {
+            std.sys.write_text(jp, "${format_report_json(rep)}\n") catch {
+                std.sys.IoError { .. } => return mcp.Tool.Result.error("failed to write json_out '$jp'")
+            }
+        }
+        if sarif_out is .Some(sp) {
+            std.sys.write_text(sp, "${format_report_sarif(rep)}\n") catch {
+                std.sys.IoError { .. } => return mcp.Tool.Result.error("failed to write sarif_out '$sp'")
+            }
+        }
+        if markdown_out is .Some(mp) {
+            std.sys.write_text(mp, format_report_markdown(rep)) catch {
+                std.sys.IoError { .. } => return mcp.Tool.Result.error("failed to write markdown_out '$mp'")
+            }
+        }
+        return mcp.Tool.Result.text(format_report_json(rep))
+    }
+
+    if tool_name == "blood_mutate_diff" {
+        let input = std.json.decode<McpDiffInput>(arguments_raw) catch {
+            bad => return mcp.Tool.Result.error(bad.format())
+        }
+        let resolved_dir = resolve_confined_path(policy.root_dir, input.dir ?? ".", true) catch {
+            Fault { message, .. } => return mcp.Tool.Result.error(message)
+        }
+        let plan = execute_plan(PlanConfig { target_dir: resolved_dir }) catch {
+            Fault { message, .. } => return mcp.Tool.Result.error(message)
+        }
+        for site in plan.mutants {
+            if site.id == input.mutant_id {
+                let raw = std.json.encode(site)
+                return mcp.Tool.Result.text(std.json.format_pretty(raw) ?? raw)
+            }
+        }
+        return mcp.Tool.Result.error("mutant_id not found: '${input.mutant_id}'")
+    }
+
+    if tool_name == "blood_mutate_report" {
+        let input = std.json.decode<McpReportInput>(arguments_raw) catch {
+            bad => return mcp.Tool.Result.error(bad.format())
+        }
+        let resolved_report = resolve_confined_path(policy.root_dir, input.report_path, true) catch {
+            Fault { message, .. } => return mcp.Tool.Result.error(message)
+        }
+        let raw = std.sys.Fs.read_text(resolved_report) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => return mcp.Tool.Result.error("failed to read report '${input.report_path}'")
+        }
+        let report = std.json.decode<MutationReport>(raw) catch {
+            std.json.Bad { .. } => return mcp.Tool.Result.error("invalid blood-mutate JSON report '${input.report_path}'")
+        }
+
+        // Optional status filtering
+        let status_filter = input.status ?? "all"
+        if status_filter != "all" {
+            let kept: Vec<MutantRecord> = []
+            for m in move report.mutants {
+                if m.status == status_filter {
+                    kept.push(move m)
+                }
+            }
+            report.mutants = kept
+        }
+
+        let fmt = ReportFormat.parse(input.format ?? "text") ?? .Text
+        let out = match fmt {
+            .Text => format_report_text(report, input.show_timeouts ?? false)
+            .Markdown => format_report_markdown(report)
+            .Sarif => format_report_sarif(report)
+            .Json => format_report_json(report)
+        }
+        return mcp.Tool.Result.text(out)
+    }
+
+    mcp.Tool.Result.error("unknown tool '$tool_name'")
+}
+
+/// Run the newline-delimited JSON-RPC stdio MCP server loop.
+pub fn run_mcp_stdio(args: [str]) -> ExitCode needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let policy = parse_mcp_args(args) catch {
+        Fault { message, .. } => {
+            std.sys.Stdio.eprintln("blood-mutate mcp: $message")
+            return .Usage
+        }
+    }
+    // Validate root_dir exists upfront so misconfigured MCP launches fail fast.
+    let _ = std.sys.Fs.resolve(policy.root_dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-mutate mcp: --mcp-root '${policy.root_dir}' does not exist")
+            return .Usage
+        }
+    }
+    try {
+        let catalog = build_mcp_catalog()?
+        let session = mcp.Session.new(mcp.Session.Config.new(TOOL_NAME.clone(), TOOL_VERSION.clone()), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let result = dispatch_mcp_tool(policy, call.name, call.arguments_raw)
+                    let _ = session.reply_tool(call.id, move result)
+                    let _ = runner.flush(mut session)?
+                }
+                _ => {}
+            }
+        }
+        .Ok
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("blood-mutate mcp: stdio transport error")
+            .Usage
+        }
+    }
+}

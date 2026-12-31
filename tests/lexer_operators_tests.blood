@@ -1,0 +1,213 @@
+/// Lexer, operator discovery, generic disambiguation, and selection tests.
+namespace blood_mutate
+
+test "lex skips comments strings raw strings triple strings and chars" {
+    let src =
+        """
+        // comment with < > && || == 0 1
+        /// doc comment != true false
+        pub fn sample(x: i64) -> str {
+            let a = "a < b && c == d"
+            let b = "interp $${if x > 0 { "hi < lo" } else { "no" }}"
+            let c = r#"raw "a == b" && false"#
+            let d = '!'
+            let r#test = x + 1
+            a
+        }
+        """
+    let sites = discover_file_mutants("sample.blood", src, OperatorFilter.all())
+    // Only `x + 1` (arith `+`, lit `1`) and body replacement `ret` should be discovered inside `sample`!
+    // Nothing from comments, normal strings, interpolated strings, raw strings, or char literals.
+    let saw_plus = false
+    let saw_lit_one = false
+    for s in sites {
+        assert s.line >= 3
+        assert s.original != "<"
+        assert s.original != ">"
+        assert s.original != "=="
+        assert s.original != "!="
+        assert s.original != "&&"
+        assert s.original != "||"
+        assert s.original != "!"
+        if s.op == "arith" && s.original == "+" && s.replacement == "-" {
+            saw_plus = true
+        }
+        if s.op == "lit" && s.original == "1" && s.replacement == "0" {
+            saw_lit_one = true
+        }
+    }
+    assert saw_plus
+    assert saw_lit_one
+}
+
+test "lex handles skip pragma inline and preceding line" {
+    let src =
+        """
+        pub fn guarded(x: i64) -> bool {
+            let a = x < 5 // blood-mutate: skip
+            // blood-mutate: skip
+            let b = x > 10
+            let c = x == 7
+            a && b && c
+        }
+        """
+    let sites = discover_file_mutants("guarded.blood", src, OperatorFilter.parse_csv("rel")?)
+    // Line 2 (`x < 5`) skipped inline; line 4 (`x > 10`) skipped by line 3 pragma; only line 5 (`x == 7`) remains.
+    assert sites.len() == 1
+    assert sites[0].original == "=="
+    assert sites[0].replacement == "!="
+    assert sites[0].line == 5
+}
+
+test "discover skips inline test blocks and generic angle brackets" {
+    let src =
+        """
+        pub fn lookup(m: Map<str, Vec<Option<u64>>>, k: str) -> bool {
+            let v: Vec<Option<u64>> = Vec.new<Option<u64>>()
+            let ok = m.contains(k) && v.len() < 10
+            ok
+        }
+
+        test "inline test should never be mutated" {
+            assert 1 < 2 && true != false
+        }
+        """
+    let sites = discover_file_mutants("gen.blood", src, OperatorFilter.parse_csv("rel,bool")?)
+    // Expect ONLY `&&` and `<` on line 3 (`v.len() < 10`). Zero generic angles, zero inline test tokens!
+    assert sites.len() == 2
+    assert sites[0].op == "bool" && sites[0].original == "&&" && sites[0].replacement == "||"
+    assert sites[1].op == "rel" && sites[1].original == "<" && sites[1].replacement == "<="
+    assert sites[1].line == 3
+}
+
+test "discover skips match patterns tuple indices array counts and unary minus" {
+    let src =
+        """
+        pub fn edge_cases(n: i64, pair: (u64, u64)) -> i64 {
+            let arr: [u8; 1] = [0u8]
+            let first = pair.0
+            let second = pair.1
+            let neg = -1
+            let out = match n {
+                0 => 42
+                1 => 99
+                k if k > 5 => k - 2
+                _ => neg
+            }
+            if first == second && arr[0] == 0u8 {
+                out
+            } else {
+                out + 1
+            }
+        }
+        """
+    let rels = discover_file_mutants("edge.blood", src, OperatorFilter.parse_csv("rel")?)
+    // `k > 5`, `first == second`, `arr[0] == 0u8`
+    assert rels.len() == 3
+    assert rels[0].original == ">" && rels[0].replacement == ">="
+
+    let ariths = discover_file_mutants("edge.blood", src, OperatorFilter.parse_csv("arith")?)
+    // Only binary `k - 2` and `out + 1` (NOT unary `-1`!)
+    assert ariths.len() == 2
+    assert ariths[0].original == "-" && ariths[0].replacement == "+"
+    assert ariths[1].original == "+" && ariths[1].replacement == "-"
+
+    let lits = discover_file_mutants("edge.blood", src, OperatorFilter.parse_csv("lit")?)
+    // Expect `arr[0]` (`0`), `-1` (`1`), and `out + 1` (`1`); not `[u8; 1]`, `.0`, `.1`, `0 =>`, `1 =>`, `0u8`.
+    for s in lits {
+        assert s.line != 2
+        assert s.line != 3
+        assert s.line != 4
+        assert s.line != 7
+        assert s.line != 8
+    }
+    assert lits.len() == 3
+}
+
+test "discover emits all six operator families including ret and neg" {
+    let src =
+        """
+        pub fn validate(x: i64, flag: bool) -> bool {
+            if !flag {
+                return false
+            }
+            let sum = x + 1
+            if sum >= 10 && flag {
+                return true
+            }
+            x != 0
+        }
+        """
+    let sites = discover_file_mutants("val.blood", src, OperatorFilter.all())
+    let has_rel = false
+    let has_bool = false
+    let has_neg = false
+    let has_arith = false
+    let has_lit = false
+    let has_ret = false
+    for s in sites {
+        if s.op == "rel" { has_rel = true }
+        if s.op == "bool" { has_bool = true }
+        if s.op == "neg" { has_neg = true }
+        if s.op == "arith" { has_arith = true }
+        if s.op == "lit" { has_lit = true }
+        if s.op == "ret" { has_ret = true }
+        assert !s.diff.is_empty()
+        assert s.fn_name == "validate"
+    }
+    assert has_rel && has_bool && has_neg && has_arith && has_lit && has_ret
+}
+
+test "discover handles Option return body replacement when no explicit return" {
+    let src =
+        """
+        pub fn find_pos(x: i64) -> Option<i64> {
+            if x > 0 { .Some(x) } else { .None }
+        }
+        """
+    let rets = discover_file_mutants("opt.blood", src, OperatorFilter.parse_csv("ret")?)
+    assert rets.len() == 1
+    assert rets[0].replacement.trim() == ".None"
+    assert rets[0].fn_name == "find_pos"
+}
+
+test "select_mutants deterministic sampling and complete disjoint sharding" {
+    let src =
+        """
+        pub fn many(a: i64, b: i64) -> bool {
+            let x = a + b - 1 + 0
+            let y = a * b / 2
+            (x < y || x <= y) && (x > 0 || x >= 1) && a == b && a != 0
+        }
+        """
+    let base = discover_file_mutants("many.blood", src, OperatorFilter.all())
+    let total = base.len()
+    assert total >= 10
+
+    let (s1, sk1) = select_mutants(base.clone(), .Some(5), 42, .None, .None)?
+    let (s2, sk2) = select_mutants(base.clone(), .Some(5), 42, .None, .None)?
+    assert s1.len() == 5
+    assert sk1 == total - 5
+    assert sk1 == sk2
+    for i in 0..5 {
+        assert s1[i].id == s2[i].id
+    }
+
+    // Sharding across 3 shards covers every mutant exactly once
+    let seen: Set<str> = Set.new()
+    for shard in 1..4 {
+        let (part, _) = select_mutants(base.clone(), .None, 1, .Some(shard), .Some(3))?
+        for item in part {
+            let inserted = seen.insert(item.id.clone())
+            assert inserted
+        }
+    }
+    assert seen.len() == total
+}
+
+test "operator filter csv parsing rejects unknown operator" {
+    let f = OperatorFilter.parse_csv("rel,neg")?
+    assert f.rel && !f.bool_op && f.neg && !f.arith && !f.lit && !f.ret
+    let bad = try OperatorFilter.parse_csv("rel,bogus")
+    assert bad.is_err()
+}

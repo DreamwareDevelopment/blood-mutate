@@ -1,0 +1,393 @@
+/// Core domain types for blood-mutate.
+/// Every type name follows Blood 0.0.28 lexicon rules (no Opts/Cfg/Ctx/Ctrl/Err suffixes).
+namespace blood_mutate
+
+pub const TOOL_NAME: str = "blood-mutate"
+pub const TOOL_VERSION: str = "0.1.0"
+pub const REPORT_SCHEMA_VERSION: u64 = 1
+
+/// Process exit status codes returned by the CLI.
+@derive(Copy, Eq, Show)
+pub enum ExitCode {
+    Ok
+    GateFailed
+    Usage
+}
+
+pub fn ExitCode.code(c: ExitCode) -> u8 {
+    match c {
+        .Ok => 0
+        .GateFailed => 1
+        .Usage => 2
+    }
+}
+
+/// Structured application error.
+@derive(Eq, Show)
+pub struct Fault {
+    pub kind: FaultKind
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    InvalidInput
+    Toolchain
+    Io
+    BaselineFailed
+    Confinement
+}
+
+pub fn Fault.invalid_input(move message: str) -> Fault {
+    Fault { kind: .InvalidInput, message }
+}
+
+pub fn Fault.toolchain(move message: str) -> Fault {
+    Fault { kind: .Toolchain, message }
+}
+
+pub fn Fault.io(move message: str) -> Fault {
+    Fault { kind: .Io, message }
+}
+
+pub fn Fault.baseline_failed(move message: str) -> Fault {
+    Fault { kind: .BaselineFailed, message }
+}
+
+pub fn Fault.confinement(move message: str) -> Fault {
+    Fault { kind: .Confinement, message }
+}
+
+/// Execution engine preference for `blood test`.
+@derive(Copy, Eq, Show)
+pub enum EngineMode {
+    Auto
+    Vm
+    Native
+}
+
+pub fn EngineMode.as_str(m: EngineMode) -> str {
+    match m {
+        .Auto => "auto"
+        .Vm => "vm"
+        .Native => "native"
+    }
+}
+
+pub fn EngineMode.parse(raw: str) -> Option<EngineMode> {
+    if raw == "auto" {
+        .Some(.Auto)
+    } else if raw == "vm" {
+        .Some(.Vm)
+    } else if raw == "native" {
+        .Some(.Native)
+    } else {
+        .None
+    }
+}
+
+/// Supported mutation operator families.
+@derive(Copy, Eq, Show)
+pub enum OperatorKind {
+    Rel
+    Bool
+    Neg
+    Arith
+    Lit
+    Ret
+}
+
+pub fn OperatorKind.code(k: OperatorKind) -> str {
+    match k {
+        .Rel => "rel"
+        .Bool => "bool"
+        .Neg => "neg"
+        .Arith => "arith"
+        .Lit => "lit"
+        .Ret => "ret"
+    }
+}
+
+pub fn OperatorKind.parse(raw: str) -> Option<OperatorKind> {
+    if raw == "rel" {
+        .Some(.Rel)
+    } else if raw == "bool" {
+        .Some(.Bool)
+    } else if raw == "neg" {
+        .Some(.Neg)
+    } else if raw == "arith" {
+        .Some(.Arith)
+    } else if raw == "lit" {
+        .Some(.Lit)
+    } else if raw == "ret" {
+        .Some(.Ret)
+    } else {
+        .None
+    }
+}
+
+/// Set of enabled operator families.
+@derive(Copy, Eq, Show)
+pub struct OperatorFilter {
+    pub rel: bool = true
+    pub bool_op: bool = true
+    pub neg: bool = true
+    pub arith: bool = true
+    pub lit: bool = true
+    pub ret: bool = true
+}
+
+pub fn OperatorFilter.all() -> OperatorFilter {
+    OperatorFilter {}
+}
+
+pub fn OperatorFilter.none() -> OperatorFilter {
+    OperatorFilter {
+        rel: false
+        bool_op: false
+        neg: false
+        arith: false
+        lit: false
+        ret: false
+    }
+}
+
+pub fn OperatorFilter.allows(f: OperatorFilter, k: OperatorKind) -> bool {
+    match k {
+        .Rel => f.rel
+        .Bool => f.bool_op
+        .Neg => f.neg
+        .Arith => f.arith
+        .Lit => f.lit
+        .Ret => f.ret
+    }
+}
+
+pub fn OperatorFilter.parse_csv(csv: str) -> OperatorFilter fails { Fault } {
+    let trimmed = csv.trim()
+    if trimmed.is_empty() || trimmed == "all" {
+        return OperatorFilter.all()
+    }
+    let out = OperatorFilter.none()
+    let parts = trimmed.split(",")
+    for part in parts {
+        let item = part.trim()
+        if item.is_empty() {
+            continue
+        }
+        match OperatorKind.parse(item) {
+            .Some(.Rel) => out.rel = true
+            .Some(.Bool) => out.bool_op = true
+            .Some(.Neg) => out.neg = true
+            .Some(.Arith) => out.arith = true
+            .Some(.Lit) => out.lit = true
+            .Some(.Ret) => out.ret = true
+            .None => fail Fault.invalid_input("unknown operator '$item' (expected rel,bool,neg,arith,lit,ret)")
+        }
+    }
+    out
+}
+
+/// Strict outcome classification for one executed mutant.
+@derive(Copy, Eq, Show)
+pub enum MutantStatus {
+    Killed
+    Survived
+    Unviable
+    Timeout
+    Skipped
+}
+
+pub fn MutantStatus.as_str(s: MutantStatus) -> str {
+    match s {
+        .Killed => "killed"
+        .Survived => "survived"
+        .Unviable => "unviable"
+        .Timeout => "timeout"
+        .Skipped => "skipped"
+    }
+}
+
+/// Output format for `blood-mutate report`.
+@derive(Copy, Eq, Show)
+pub enum ReportFormat {
+    Text
+    Markdown
+    Sarif
+    Json
+}
+
+pub fn ReportFormat.parse(raw: str) -> Option<ReportFormat> {
+    if raw == "text" {
+        .Some(.Text)
+    } else if raw == "markdown" || raw == "md" {
+        .Some(.Markdown)
+    } else if raw == "sarif" {
+        .Some(.Sarif)
+    } else if raw == "json" {
+        .Some(.Json)
+    } else {
+        .None
+    }
+}
+
+/// A discovered single-site mutation before execution.
+@derive(Eq, Show, std.Json)
+pub struct MutantSite {
+    pub id: str
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub start_byte: u64
+    pub end_byte: u64
+    pub op: str
+    pub fn_name: str
+    pub original: str
+    pub replacement: str
+    pub description: str
+    pub diff: str
+}
+
+/// Execution result for a single mutant site.
+@derive(Eq, Show, std.Json)
+pub struct MutantRecord {
+    pub id: str
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub op: str
+    pub fn_name: str
+    pub original: str
+    pub replacement: str
+    pub description: str
+    pub status: str
+    pub untested: bool = false
+    pub engine_used: str = ""
+    pub elapsed_ms: u64 = 0
+    pub failing_test: str = ""
+    pub reason: str = ""
+    pub diff: str = ""
+    pub reaching_tests: u64 = 0
+}
+
+/// Baseline green control run metrics.
+@derive(Eq, Show, std.Json)
+pub struct ControlSummary {
+    pub ok: bool
+    pub engine: str
+    pub elapsed_ms: u64
+    pub listed_tests: u64
+    pub passed_tests: u64
+}
+
+/// Aggregate summary metrics for a mutation testing run.
+@derive(Eq, Show, std.Json)
+pub struct ReportSummary {
+    pub total: u64
+    pub killed: u64
+    pub survived: u64
+    pub unviable: u64
+    pub timeout: u64
+    pub skipped: u64
+    pub untested: u64
+    pub kill_rate_pct: Option<f64> = .None
+    pub elapsed_ms: u64
+}
+
+/// Top-level JSON report emitted by `blood-mutate run --json`.
+@derive(Eq, Show, std.Json)
+pub struct MutationReport {
+    pub schema_version: u64 = REPORT_SCHEMA_VERSION
+    pub tool_version: str = TOOL_VERSION
+    pub toolchain: str = ""
+    pub target_root: str = ""
+    pub engine: str = "auto"
+    pub control: ControlSummary
+    pub summary: ReportSummary
+    pub mutants: Vec<MutantRecord> = []
+}
+
+/// Top-level JSON report emitted by `blood-mutate plan --json`.
+@derive(Eq, Show, std.Json)
+pub struct PlanReport {
+    pub schema_version: u64 = REPORT_SCHEMA_VERSION
+    pub tool_version: str = TOOL_VERSION
+    pub target_root: str = ""
+    pub files_scanned: u64 = 0
+    pub total_discovered: u64 = 0
+    pub total_selected: u64 = 0
+    pub skipped_count: u64 = 0
+    pub mutants: Vec<MutantSite> = []
+}
+
+/// Inclusive 1-based line interval in a file.
+@derive(Copy, Eq, Show)
+pub struct LineRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// Changed lines parsed from `git diff --unified=0`.
+pub struct DiffLineSet {
+    pub files: Map<str, Vec<LineRange>>
+}
+
+pub fn DiffLineSet.contains_line(set: DiffLineSet, rel_path: str, line: u64) -> bool {
+    match set.files.get_view(rel_path) {
+        .Some(ranges) => {
+            for r in ranges {
+                if line >= r.start && line <= r.end {
+                    return true
+                }
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+/// Shared planning filters used by `plan`, `run`, and MCP tools.
+@derive(Eq, Show)
+pub struct PlanConfig {
+    pub target_dir: str = "."
+    pub diff_base: Option<str> = .None
+    pub files: Vec<str> = []
+    pub excludes: Vec<str> = []
+    pub operators: OperatorFilter = OperatorFilter {}
+    pub sample: Option<u64> = .None
+    pub seed: u64 = 1
+    pub shard_index: Option<u64> = .None
+    pub shard_total: Option<u64> = .None
+    pub json_output: bool = false
+}
+
+/// Execution settings for `blood-mutate run`.
+@derive(Eq, Show)
+pub struct RunConfig {
+    pub plan: PlanConfig = PlanConfig {}
+    pub engine: EngineMode = .Auto
+    pub jobs: u64 = 2
+    pub timeout_ms: Option<u64> = .None
+    pub timeout_multiplier: f64 = 5.0
+    pub min_timeout_ms: u64 = 10_000
+    pub full_suite: bool = false
+    pub timeout_as_killed: bool = false
+    pub min_kill_rate: Option<f64> = .None
+    pub json_stdout: bool = false
+    pub json_file: Option<str> = .None
+    pub sarif_file: Option<str> = .None
+    pub markdown_file: Option<str> = .None
+    pub keep_scratch: bool = false
+    pub scratch_dir: Option<str> = .None
+    pub blood_bin: str = ""
+    pub show_timeouts: bool = false
+    pub quiet: bool = false
+}
+
+/// Operator security policy for `blood-mutate mcp`.
+@derive(Eq, Show)
+pub struct McpPolicy {
+    pub root_dir: str = "."
+    pub blood_bin: str = ""
+    pub max_jobs: u64 = 2
+}

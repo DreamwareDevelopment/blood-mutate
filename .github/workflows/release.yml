@@ -1,0 +1,388 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build, attest, and attach binaries to (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Validate Tag & Ensure GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Resolve release tag
+        id: tag
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          case "$tag" in
+            v[0-9]*) ;;
+            *)
+              echo "error: invalid release tag '$tag'" >&2
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
+            echo "error: tag '$tag' does not match semver format" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure GitHub Release exists
+        env:
+          REL_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${REL_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${REL_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "blood-mutate ${REL_TAG}" \
+              --generate-notes
+          fi
+
+  build-linux-x86_64:
+    name: Build, Attest & Attach Linux x86_64 Release Binary
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      sha256: ${{ steps.pkg.outputs.sha256 }}
+    env:
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_LINUX_X86_64_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REL_TAG: ${{ needs.prepare-release.outputs.tag }}
+      REL_VERSION: ${{ needs.prepare-release.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install verified Blood v${{ env.BLOOD_VERSION }} (linux-x86_64)
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "$tmp/$archive"
+          echo "${BLOOD_LINUX_X86_64_SHA256}  ${tmp}/${archive}" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Build & verify Linux x86_64 release binary
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood lint --dead --entry blood_mutate.main
+          blood build --release blood_mutate.main -o blood-mutate
+          ./blood-mutate version
+          ./blood-mutate help > /dev/null
+
+      - name: Package archive & SHA-256 checksum
+        id: pkg
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage
+          cp blood-mutate LICENSE README.md SKILL.md dist/stage/
+          archive="blood-mutate-${REL_VERSION}-linux-x86_64.tar.gz"
+          tar -C dist/stage -czf "dist/${archive}" blood-mutate LICENSE README.md SKILL.md
+          (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          digest="$(cut -d ' ' -f 1 "dist/${archive}.sha256")"
+          echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/blood-mutate-${{ needs.prepare-release.outputs.version }}-linux-x86_64.tar.gz
+
+      - name: Upload Linux x86_64 asset to GitHub Release
+        run: |
+          set -euo pipefail
+          archive="blood-mutate-${REL_VERSION}-linux-x86_64.tar.gz"
+          gh release upload "${REL_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            "dist/${archive}" \
+            "dist/${archive}.sha256" \
+            --clobber
+
+  build-linux-arm64:
+    name: Build, Attest & Attach Linux arm64 Release Binary
+    needs: prepare-release
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      sha256: ${{ steps.pkg.outputs.sha256 }}
+    env:
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_LINUX_ARM64_SHA256: "657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
+      BLOOD_CPU: "generic"
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REL_TAG: ${{ needs.prepare-release.outputs.tag }}
+      REL_VERSION: ${{ needs.prepare-release.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install verified Blood v${{ env.BLOOD_VERSION }} (linux-arm64)
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "$tmp/$archive"
+          echo "${BLOOD_LINUX_ARM64_SHA256}  ${tmp}/${archive}" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Build & verify Linux arm64 release binary
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood lint --dead --entry blood_mutate.main
+          blood build --release blood_mutate.main -o blood-mutate
+          ./blood-mutate version
+          ./blood-mutate help > /dev/null
+
+      - name: Package archive & SHA-256 checksum
+        id: pkg
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage
+          cp blood-mutate LICENSE README.md SKILL.md dist/stage/
+          archive="blood-mutate-${REL_VERSION}-linux-arm64.tar.gz"
+          tar -C dist/stage -czf "dist/${archive}" blood-mutate LICENSE README.md SKILL.md
+          (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          digest="$(cut -d ' ' -f 1 "dist/${archive}.sha256")"
+          echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/blood-mutate-${{ needs.prepare-release.outputs.version }}-linux-arm64.tar.gz
+
+      - name: Upload Linux arm64 asset to GitHub Release
+        run: |
+          set -euo pipefail
+          archive="blood-mutate-${REL_VERSION}-linux-arm64.tar.gz"
+          gh release upload "${REL_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            "dist/${archive}" \
+            "dist/${archive}.sha256" \
+            --clobber
+
+  build-macos-arm64:
+    # Founder-approved macOS release runner (SEC-4800, 2026-12-31, tag-only release job).
+    name: Build, Attest & Attach macOS arm64 Release Binary
+    needs: prepare-release
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      sha256: ${{ steps.pkg.outputs.sha256 }}
+    env:
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_MACOS_ARM64_SHA256: "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REL_TAG: ${{ needs.prepare-release.outputs.tag }}
+      REL_VERSION: ${{ needs.prepare-release.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install verified Blood v${{ env.BLOOD_VERSION }} (macos-arm64)
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "$tmp/$archive"
+          echo "${BLOOD_MACOS_ARM64_SHA256}  ${tmp}/${archive}" | shasum -a 256 -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Build & verify macOS arm64 release binary
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood lint --dead --entry blood_mutate.main
+          blood build --release blood_mutate.main -o blood-mutate
+          ./blood-mutate version
+          ./blood-mutate help > /dev/null
+
+      - name: Package archive & SHA-256 checksum
+        id: pkg
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage
+          cp blood-mutate LICENSE README.md SKILL.md dist/stage/
+          archive="blood-mutate-${REL_VERSION}-macos-arm64.tar.gz"
+          COPYFILE_DISABLE=1 tar -C dist/stage -czf "dist/${archive}" blood-mutate LICENSE README.md SKILL.md
+          (cd dist && shasum -a 256 "${archive}" > "${archive}.sha256")
+          digest="$(cut -d ' ' -f 1 "dist/${archive}.sha256")"
+          echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/blood-mutate-${{ needs.prepare-release.outputs.version }}-macos-arm64.tar.gz
+
+      - name: Upload macOS arm64 asset to GitHub Release
+        run: |
+          set -euo pipefail
+          archive="blood-mutate-${REL_VERSION}-macos-arm64.tar.gz"
+          gh release upload "${REL_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            "dist/${archive}" \
+            "dist/${archive}.sha256" \
+            --clobber
+
+  update-homebrew-tap:
+    name: Update DreamwareDevelopment/homebrew-tap Formula
+    needs:
+      - prepare-release
+      - build-linux-x86_64
+      - build-linux-arm64
+      - build-macos-arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      REL_TAG: ${{ needs.prepare-release.outputs.tag }}
+      REL_VERSION: ${{ needs.prepare-release.outputs.version }}
+      SHA_MACOS_ARM64: ${{ needs.build-macos-arm64.outputs.sha256 }}
+      SHA_LINUX_X86_64: ${{ needs.build-linux-x86_64.outputs.sha256 }}
+      SHA_LINUX_ARM64: ${{ needs.build-linux-arm64.outputs.sha256 }}
+    steps:
+      - name: Check HOMEBREW_TAP_TOKEN secret
+        id: auth
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN secret is not configured; skipping DreamwareDevelopment/homebrew-tap update."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout DreamwareDevelopment/homebrew-tap
+        if: steps.auth.outputs.configured == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: DreamwareDevelopment/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update & push Formula/blood-mutate.rb
+        if: steps.auth.outputs.configured == 'true'
+        working-directory: homebrew-tap
+        run: |
+          set -euo pipefail
+          for d in "${SHA_MACOS_ARM64}" "${SHA_LINUX_X86_64}" "${SHA_LINUX_ARM64}"; do
+            if ! printf '%s' "$d" | grep -Eq '^[0-9a-f]{64}$'; then
+              echo "error: invalid SHA-256 digest '$d'" >&2
+              exit 1
+            fi
+          done
+
+          cat > Formula/blood-mutate.rb <<EOF
+          class BloodMutate < Formula
+            desc "Pure-Blood mutation testing CLI and confined stdio MCP server for Blood"
+            homepage "https://github.com/DreamwareDevelopment/blood-mutate"
+            version "${REL_VERSION}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/DreamwareDevelopment/blood-mutate/releases/download/${REL_TAG}/blood-mutate-${REL_VERSION}-macos-arm64.tar.gz"
+                sha256 "${SHA_MACOS_ARM64}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/DreamwareDevelopment/blood-mutate/releases/download/${REL_TAG}/blood-mutate-${REL_VERSION}-linux-x86_64.tar.gz"
+                sha256 "${SHA_LINUX_X86_64}"
+              end
+
+              on_arm do
+                url "https://github.com/DreamwareDevelopment/blood-mutate/releases/download/${REL_TAG}/blood-mutate-${REL_VERSION}-linux-arm64.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              end
+            end
+
+            def install
+              bin.install "blood-mutate"
+              doc.install "README.md", "SKILL.md", "LICENSE"
+            end
+
+            test do
+              assert_match "blood-mutate #{version}", shell_output("#{bin}/blood-mutate version")
+            end
+          end
+          EOF
+
+          ruby -c Formula/blood-mutate.rb
+
+          if git diff --quiet Formula/blood-mutate.rb; then
+            echo "Formula/blood-mutate.rb is already up to date for ${REL_TAG}."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/blood-mutate.rb
+          git commit -m "blood-mutate ${REL_VERSION}"
+          git push origin main

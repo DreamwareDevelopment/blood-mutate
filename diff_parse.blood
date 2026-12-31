@@ -1,0 +1,202 @@
+/// Pure-Blood git unified-0 diff parser and single-site unified diff generator.
+/// Zero FFI, zero external diff dependency.
+namespace blood_mutate
+
+/// Parse `git diff --unified=0 --no-color` output into a [[DiffLineSet]] mapping
+/// normalized repo-relative paths to 1-based inclusive changed line intervals.
+pub fn parse_git_diff(diff_text: str) -> DiffLineSet {
+    let files: Map<str, Vec<LineRange>> = Map.new()
+    let current_file: Option<str> = .None
+
+    let lines = diff_text.lines()
+    for raw_line in lines {
+        let line = raw_line.trim_end()
+        if line.starts_with("+++ ") {
+            let rest = line[4..line.len()].clone()
+            if rest == "/dev/null" {
+                current_file = .None
+            } else if rest.starts_with("b/") {
+                current_file = .Some(rest[2..rest.len()].clone())
+            } else {
+                current_file = .Some(rest)
+            }
+            continue
+        }
+        if line.starts_with("@@ ") {
+            let .Some(path) = current_file.clone() else { continue }
+            match parse_hunk_new_range(line) {
+                .Some(rng) => {
+                    match files.get_view(path) {
+                        .Some(_) => {
+                            let existing = files.remove(path) ?? []
+                            existing.push(rng)
+                            files.insert(move path, move existing)
+                        }
+                        .None => {
+                            let fresh: Vec<LineRange> = [rng]
+                            files.insert(move path, move fresh)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    DiffLineSet { files }
+}
+
+/// Extract `+start[,count]` from a unified diff hunk header `@@ -a,b +c,d @@`.
+/// Returns `.None` for pure-deletion hunks (`count == 0`).
+priv fn parse_hunk_new_range(header: view str) -> Option<LineRange> {
+    let bytes: [u8] = header
+    let n = bytes.len
+    let i: u64 = 0
+    while i < n && bytes[i] != '+' {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    i += 1
+    let start_begin = i
+    while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+        i += 1
+    }
+    if i == start_begin {
+        return .None
+    }
+    let start_str: view str = header[start_begin..i]
+    let start = std.num.parse_u64(start_str) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let count: u64 = 1
+    if i < n && bytes[i] == ',' {
+        i += 1
+        let cnt_begin = i
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            i += 1
+        }
+        if i > cnt_begin {
+            let cnt_str: view str = header[cnt_begin..i]
+            count = std.num.parse_u64(cnt_str) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        }
+    }
+    if count == 0 || start == 0 {
+        return .None
+    }
+    .Some(LineRange { start, end: start + count - 1 })
+}
+
+/// Apply a single-site byte-range replacement to `source`.
+pub fn apply_mutation_bytes(source: str, start_byte: u64, end_byte: u64, replacement: str) -> str fails { Fault } {
+    let len = source.len()
+    if start_byte > end_byte || end_byte > len {
+        fail Fault.invalid_input("mutation byte span [$start_byte..$end_byte] out of bounds for length $len")
+    }
+    let out = std.bytes.Bytes.with_capacity(len + replacement.len())
+    out.push_str(source[0..start_byte])
+    out.push_str(replacement)
+    out.push_str(source[end_byte..len])
+    out.to_str() catch {
+        std.Malformed { .. } => fail Fault.invalid_input("mutation produced invalid UTF-8")
+    }
+}
+
+/// Split `source` into line slices preserving exact line counts without trailing `\r`.
+priv fn split_source_lines(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if source.is_empty() {
+        return out
+    }
+    let bytes: [u8] = source
+    let n = bytes.len
+    let start: u64 = 0
+    for i in 0..n {
+        if bytes[i] == '\n' {
+            let end = if i > start && bytes[i - 1] == '\r' { i - 1 } else { i }
+            out.push(source[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < n {
+        let end = if n > start && bytes[n - 1] == '\r' { n - 1 } else { n }
+        out.push(source[start..end].clone())
+    }
+    out
+}
+
+/// Generate a standard unified diff for a single-site mutation with `context` surrounding lines.
+pub fn format_unified_diff(
+    rel_path: str,
+    original_source: str,
+    start_byte: u64,
+    end_byte: u64,
+    replacement: str,
+    context: u64 = 2,
+) -> str {
+    let mutated = apply_mutation_bytes(original_source, start_byte, end_byte, replacement) catch {
+        Fault { .. } => return ""
+    }
+    let old_lines = split_source_lines(original_source)
+    let new_lines = split_source_lines(mutated)
+
+    // Find first and last differing line indices.
+    let prefix: u64 = 0
+    let min_len = if old_lines.len() < new_lines.len() { old_lines.len() } else { new_lines.len() }
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1
+    }
+    let old_end = old_lines.len()
+    let new_end = new_lines.len()
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
+    }
+    if prefix == old_end && prefix == new_end {
+        return ""
+    }
+
+    let ctx_start = if prefix > context { prefix - context } else { 0 }
+    let old_ctx_end = if old_end + context < old_lines.len() { old_end + context } else { old_lines.len() }
+    let new_ctx_end = if new_end + context < new_lines.len() { new_end + context } else { new_lines.len() }
+
+    let old_count = old_ctx_end - ctx_start
+    let new_count = new_ctx_end - ctx_start
+    let start_line = ctx_start + 1
+
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("--- a/")
+    buf.push_str(rel_path)
+    buf.push_str("\n+++ b/")
+    buf.push_str(rel_path)
+    buf.push_str("\n@@ -")
+    buf.push_u64(start_line)
+    buf.push_byte(',')
+    buf.push_u64(old_count)
+    buf.push_str(" +")
+    buf.push_u64(start_line)
+    buf.push_byte(',')
+    buf.push_u64(new_count)
+    buf.push_str(" @@\n")
+
+    for i in ctx_start..prefix {
+        buf.push_byte(' ')
+        buf.push_str(old_lines[i])
+        buf.push_byte('\n')
+    }
+    for i in prefix..old_end {
+        buf.push_byte('-')
+        buf.push_str(old_lines[i])
+        buf.push_byte('\n')
+    }
+    for i in prefix..new_end {
+        buf.push_byte('+')
+        buf.push_str(new_lines[i])
+        buf.push_byte('\n')
+    }
+    for i in old_end..old_ctx_end {
+        buf.push_byte(' ')
+        buf.push_str(old_lines[i])
+        buf.push_byte('\n')
+    }
+    buf.to_str() ?? ""
+}

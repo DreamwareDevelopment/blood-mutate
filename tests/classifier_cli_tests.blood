@@ -1,0 +1,162 @@
+/// Strict 8-step Blood 0.0.28 outcome classifier and CLI argument parser tests.
+namespace blood_mutate
+
+priv fn fake_output(code: u8, stdout: str, timed_out: bool = false) -> std.sys.Output {
+    std.sys.Output {
+        status: .Code { code }
+        stdout: stdout.clone()
+        stderr: ""
+        timed_out
+        elapsed_ms: 250
+    }
+}
+
+test "classifier prioritizes process timeout above all" {
+    let out = fake_output(1, r#"{"ok":false,"exit_code":1,"failed":1,"choices":[{"name":"t","observation":{"stop":"Failed","detail":"assert"}}]}"#, true)
+    let cls = classify_blood_test_output(out, .Auto, "vm")
+    assert cls is .Timeout { .. }
+}
+
+test "classifier catches native timeout before killed despite exit 1 and failed 1" {
+    let body = r#"{"ok":false,"exit_code":1,"requested_engine":"native","picked":5,"executed":5,"passed":4,"failed":1,"refused":0,"refusals":[],"choices":[{"name":"spin","refusal":"","observation":{"stop":"Timeout","detail":"case timed out after 2000 ms"}}]}"#
+    let cls = classify_blood_test_output(fake_output(1, body), .Native, "native")
+    assert cls is .Timeout { .. }
+}
+
+test "classifier catches vm step_budget_exceeded before unviable despite exit 2 and refused 1" {
+    let body = r#"{"ok":false,"exit_code":2,"requested_engine":"vm","picked":5,"executed":5,"passed":4,"failed":0,"refused":1,"refusals":[{"name":"spin","why":"the VM stopped without a verdict (step_budget_exceeded)"}],"choices":[{"name":"spin","refusal":"","observation":{"stop":"Gap","detail":"the VM stopped without a verdict (step_budget_exceeded)"}}]}"#
+    let cls = classify_blood_test_output(fake_output(2, body), .Auto, "vm")
+    assert cls is .Timeout { .. }
+}
+
+test "classifier records killed on assertion failure with test name" {
+    let body = r#"{"ok":false,"exit_code":1,"requested_engine":"vm","picked":5,"executed":2,"passed":1,"failed":1,"refused":0,"refusals":[],"choices":[{"name":"adult boundary","refusal":"","observation":{"stop":"Failed","detail":"assertion_failed: false != true"}}]}"#
+    let cls = classify_blood_test_output(fake_output(1, body), .Auto, "vm")
+    match cls {
+        .Killed { failing_test, detail, reaching_tests } => {
+            assert failing_test == "adult boundary"
+            assert detail.contains("assertion_failed")
+            assert reaching_tests == 5
+        }
+        _ => assert false
+    }
+}
+
+test "classifier promotes non-budget vm gap and engine refusal to native fallback under auto" {
+    let body = r#"{"ok":false,"exit_code":2,"requested_engine":"vm","picked":2,"executed":2,"passed":1,"failed":0,"refused":1,"refusals":[],"choices":[{"name":"host io","refusal":"","observation":{"stop":"Gap","detail":"unsupported host syscall in vm"}}]}"#
+    let auto_cls = classify_blood_test_output(fake_output(2, body), .Auto, "vm")
+    assert auto_cls is .NeedsNativeFallback { .. }
+
+    let vm_only_cls = classify_blood_test_output(fake_output(2, body), .Vm, "vm")
+    assert vm_only_cls is .Unviable { .. }
+
+    // Real Blood 0.0.28 HostEffectful refusal under --engine vm
+    let engine_refusal = r#"{"ok":false,"exit_code":2,"requested_engine":"vm","picked":55,"executed":0,"passed":0,"failed":0,"refused":55,"refusals":[{"name":"mcp test","why":"the test cannot run on the requested engine: drop `--engine` to select a compatible engine automatically"}],"choices":[{"name":"mcp test","refusal":"the test cannot run on the requested engine: drop `--engine` to select a compatible engine automatically","observation":null}]}"#
+    let auto_ref = classify_blood_test_output(fake_output(2, engine_refusal), .Auto, "vm")
+    assert auto_ref is .NeedsNativeFallback { .. }
+    match classify_blood_test_output(fake_output(2, engine_refusal), .Vm, "vm") {
+        .Unviable { reason } => assert reason.contains("cannot run on the requested engine")
+        _ => assert false
+    }
+}
+
+test "classifier treats compile refusal as unviable even when unaffected tests executed or zero picked" {
+    let body = r#"{"ok":false,"exit_code":2,"requested_engine":"vm","picked":5,"executed":4,"passed":4,"failed":0,"refused":1,"refusals":[{"name":"adult boundary","why":"[check] rejected type_mismatch: expected `i64`, found `str`"}],"choices":[{"name":"adult boundary","refusal":"[check] rejected type_mismatch","observation":null}]}"#
+    let cls = classify_blood_test_output(fake_output(2, body), .Auto, "vm")
+    assert cls is .Unviable { .. }
+
+    // Whole-file syntax error yields picked=0, executed=0, refused=1: MUST be Unviable, NOT Untested!
+    let load_err = r#"{"ok":false,"exit_code":2,"requested_engine":"auto","picked":0,"executed":0,"passed":0,"failed":0,"refused":1,"refusals":[{"name":"request","why":"unclosed_delimiter at foo.blood:3:1"}],"choices":[]}"#
+    match classify_blood_test_output(fake_output(2, load_err), .Auto, "auto") {
+        .Unviable { reason } => assert reason.contains("unclosed_delimiter")
+        _ => assert false
+    }
+
+    // Top-level-only VM incompatibility refusal (choices empty) still triggers Native fallback under Auto
+    let top_vm_gap = r#"{"ok":false,"exit_code":2,"requested_engine":"auto","picked":1,"executed":0,"passed":0,"failed":0,"refused":1,"refusals":[{"name":"t","why":"the test cannot run on the requested engine"}],"choices":[]}"#
+    assert classify_blood_test_output(fake_output(2, top_vm_gap), .Auto, "auto") is .NeedsNativeFallback { .. }
+}
+
+test "classifier detects untested files clean survived runs and anomalous zero-executed passes" {
+    let no_match = r#"{"ok":false,"exit_code":2,"requested_engine":"vm","picked":0,"executed":0,"passed":0,"failed":0,"refused":1,"refusals":[{"name":"orphan.blood","why":"no matching tests"}],"choices":[]}"#
+    assert classify_blood_test_output(fake_output(2, no_match), .Auto, "vm") is .Untested
+
+    // Zero picked and zero executed with no refusals is Untested; picked=1 executed=0 ok=true is ToolFailure
+    let zero_picked = r#"{"ok":true,"exit_code":0,"requested_engine":"auto","picked":0,"executed":0,"passed":0,"failed":0,"refused":0,"refusals":[],"choices":[]}"#
+    assert classify_blood_test_output(fake_output(0, zero_picked), .Auto, "auto") is .Untested
+
+    let picked_not_run = r#"{"ok":true,"exit_code":0,"requested_engine":"auto","picked":1,"executed":0,"passed":0,"failed":0,"refused":0,"refusals":[],"choices":[]}"#
+    assert classify_blood_test_output(fake_output(0, picked_not_run), .Auto, "auto") is .ToolFailure { .. }
+
+    // Non-numeric u64 field defaults to 0 (not 1), and exit_code != 0 cannot be Survived
+    let bad_exit = r#"{"ok":true,"exit_code":1,"requested_engine":"auto","picked":"bad","executed":5,"passed":5,"failed":0,"refused":0,"refusals":[],"choices":[]}"#
+    let parsed = parse_blood_test_json(bad_exit)?
+    assert parsed.picked == 0
+    assert classify_blood_test_output(fake_output(1, bad_exit), .Auto, "auto") is .ToolFailure { .. }
+
+    let passed = r#"{"ok":true,"exit_code":0,"requested_engine":"vm","picked":5,"executed":5,"passed":5,"failed":0,"refused":0,"refusals":[],"choices":[{"name":"clamp","refusal":"","observation":{"stop":"Complete","detail":""}}]}"#
+    match classify_blood_test_output(fake_output(0, passed), .Auto, "vm") {
+        .Survived { reaching_tests } => assert reaching_tests == 5
+        _ => assert false
+    }
+}
+
+test "resolve_blood_binary and query_blood_version handle explicit path and missing executable" {
+    provide { std.sys.Host } {
+        let explicit = resolve_blood_binary("  /custom/path/blood  ")?
+        assert explicit == "/custom/path/blood"
+        let missing_ver = query_blood_version("/nonexistent/blood-mutate-missing-bin")
+        assert missing_ver == "unknown"
+    }
+}
+
+test "classifier returns ToolFailure on malformed json" {
+    let cls = classify_blood_test_output(fake_output(2, "not json"), .Auto, "vm")
+    assert cls is .ToolFailure { .. }
+}
+
+test "cli argument parsers validate options and reject invalid values" {
+    let p = parse_plan_args(["./pkg", "--diff", "origin/main", "--op", "rel,bool", "--sample", "10", "--seed", "7", "--shard", "2/4", "--json"])?
+    assert p.target_dir == "./pkg"
+    assert p.diff_base == .Some("origin/main")
+    assert p.operators.rel && p.operators.bool_op && !p.operators.arith
+    assert p.sample == .Some(10)
+    assert p.seed == 7
+    assert p.shard_index == .Some(2)
+    assert p.shard_total == .Some(4)
+    assert p.json_output
+
+    let p_default_diff = parse_plan_args(["--diff", "--json"])?
+    assert p_default_diff.diff_base == .Some("HEAD")
+
+    let r = parse_run_args([".", "--engine", "native", "--jobs", "4", "--min-kill-rate", "85.5", "--sarif", "out.sarif", "--markdown", "out.md", "--json", "out.json", "--full-suite"])?
+    assert r.engine == .Native
+    assert r.jobs == 4
+    assert r.min_kill_rate == .Some(85.5)
+    assert r.sarif_file == .Some("out.sarif")
+    assert r.markdown_file == .Some("out.md")
+    assert r.json_file == .Some("out.json")
+    assert r.full_suite
+
+    assert (try parse_run_args(["--jobs", "0"])).is_err()
+    assert (try parse_run_args(["--engine", "wasm"])).is_err()
+    assert (try parse_run_args(["--min-kill-rate", "120"])).is_err()
+    assert (try parse_shard_spec("0/2")).is_err()
+    assert (try parse_shard_spec("3/2")).is_err()
+    assert (try parse_mcp_args(["--max-jobs", "99"])).is_err()
+
+    assert ExitCode.Ok.code() == 0
+    assert ExitCode.GateFailed.code() == 1
+    assert ExitCode.Usage.code() == 2
+}
+
+test "excluded source path filters manifests tests benches and custom patterns" {
+    assert is_excluded_source_path("package.blood", [])
+    assert is_excluded_source_path("workspace.blood", [])
+    assert is_excluded_source_path("math_tests.blood", [])
+    assert is_excluded_source_path("tests/unit.blood", [])
+    assert is_excluded_source_path("benches/core_bench.blood", [])
+    assert is_excluded_source_path("README.md", [])
+    assert !is_excluded_source_path("src/math.blood", [])
+    assert is_excluded_source_path("src/generated.blood", ["generated"])
+}
