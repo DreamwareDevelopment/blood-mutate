@@ -92,9 +92,9 @@ Exposes 4 tools over newline-delimited JSON-RPC stdio (`pkg/mcp` + `pkg/mcp/stdi
 
 Every input and output path is normalized and symlink-resolved against `--mcp-root`. See [SKILL.md](SKILL.md) and [SECURITY.md](SECURITY.md).
 
-## Proving Ground: Dogfooding on Bleeding Frog
+## Proving Ground: Dogfooding on `bloodcrawler`
 
-On `DreamwareDevelopment/BleedingFrog` (82 passing Blood `0.0.28` tests across 36 source files, 5,473 discovered mutation sites), a 24-mutant sample across `parse/url.blood`, `parse/robots.blood`, and `parse/simhash.blood` ran with **0 unviable mutants** (100% clean compilation via hybrid `BLOOD_TEST_VM=1`) and immediately surfaced **11 genuine surviving mutants** (54.2% kill rate), including:
+On [`DreamwareDevelopment/bloodcrawler`](https://github.com/DreamwareDevelopment/bloodcrawler) (82 passing Blood `0.0.28` tests across 36 source files, 5,473 discovered mutation sites), a 24-mutant sample across `parse/url.blood`, `parse/robots.blood`, and `parse/simhash.blood` ran with **0 unviable mutants** (100% clean compilation via hybrid `BLOOD_TEST_VM=1`) and immediately surfaced **11 genuine surviving mutants** (54.2% kill rate), including:
 
 - `parse/url.blood:182` (`host_in_scope`): flipping `if s.is_empty() || c.is_empty() { return false }` to `return true` survived all 82 tests.
 - `parse/url.blood:150` (`url_origin`): inverting `u.scheme == "https" && p == 443u16` to `p != 443u16` survived.
